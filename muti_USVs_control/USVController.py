@@ -658,6 +658,8 @@ class MPCController:
         self.terminal_diagnostics = {'mode': 'legacy', 'nominal_plan_checked': False,
                                      'certificate_scope': 'original heuristic; no certificate'}
         current_state = np.asarray(current_state, dtype=float).flatten()
+        simulation_memory = current_state[6:9].copy() if current_state.size == 9 else None
+        current_state = current_state[:6]
 
         # 计算到LOS目标点的距离误差
         distance_error = np.linalg.norm(np.array(desired_state) - current_state)
@@ -667,11 +669,14 @@ class MPCController:
         # ARX滞后项初值：模型自递归估计当前导数 du/dv/dr
         # （上拍实测状态 + 上拍实际下发推力 + 上拍滞后项），不用动捕状态差分——
         # 动捕帧率抖动会把差分变成噪声放大器，污染预测起点
-        if self._prev_uvr is not None and self._prev_ctrl is not None:
+        if simulation_memory is not None:
+            d0 = simulation_memory
+        elif self._prev_uvr is not None and self._prev_ctrl is not None:
             d0 = np.array(self._arx_step(self._prev_uvr, self._prev_derivs, self._prev_ctrl))
         else:
             d0 = np.zeros(3)
-        d0 = np.clip(d0, [-5.0, -3.0, -10.0], [5.0, 3.0, 10.0])
+        if simulation_memory is None:
+            d0 = np.clip(d0, [-5.0, -3.0, -10.0], [5.0, 3.0, 10.0])
         self._prev_uvr = current_state[0:3].copy()
         self._prev_derivs = d0.copy()
 
@@ -914,18 +919,19 @@ class USVDynamics:
     """USV动力学和运动学模型类，该模块采用数据驱动的模型"""
     def __init__(self):
         """初始化USV动力学模型"""
-        # 状态向量: [u, v, r, x, y, psi]
+        # 九维增广状态: [u, v, r, x, y, psi, du_prev, dv_prev, dr_prev]
         # u: 前向速度 (m/s)
         # v: 横向速度 (m/s)
         # r: 偏航角速度 (rad/s)
         # x: x坐标 (m)
         # y: y坐标 (m)
         # psi: 偏航角 (rad)
-        self.state = np.zeros(6)
+        self.state = np.zeros(9)
         self.reference_point = np.zeros(2)
         
         # 控制参数
         self.T = 0.1  # 采样时间 (s)
+        self._arx_coefficients = MPCController._parse_arx_equations(MPCController.ARX_EQUATIONS)
 
         # # ===== Fossen 3自由度模型参数（当前为占位值，待实船辨识后替换） =====
         # self.thruster_separation = 0.4  # 两桨间距 (m)，差动产生艏摇力矩的力臂
@@ -942,73 +948,35 @@ class USVDynamics:
         # self.Yvq = 20.0
         # self.Nrq = 2.0
     
+    def configure_arx(self, controller):
+        """与当前 NMPC 使用同一份已解析系数及采样周期。"""
+        self._arx_coefficients = tuple(tuple(row) for row in
+                                       (controller._du_c, controller._dv_c, controller._dr_c))
+        self.T = controller.T
+
     def reset_state(self, initial_state=None):
-        """
-        重置USV状态
-        
-        参数:
-            initial_state: 初始状态向量，如果为None则重置为零向量
-        """
-        if initial_state is None:
-            self.state = np.zeros(6)
-        else:
-            self.state = np.array(initial_state)
-    
+        """接受六维物理状态（记忆清零）或完整九维 ARX 初态。"""
+        self.set_state(np.zeros(9) if initial_state is None else initial_state)
+
     def update_state(self, Tp, Ts):
-        """
-        使用动力学和运动学方程更新USV状态
-        
-        参数:
-            Tp: 左推力器推力 (N)
-            Ts: 右推力器推力 (N)
-        """
-        # 获取当前状态
-        u = self.state[0]
-        v = self.state[1]
-        r = self.state[2]
-        x = self.state[3]
-        y = self.state[4]
-        psi = self.state[5]
-        
-        # 计算状态导数
-        du_dt = -0.578486 * v * r + -0.590191 * u + -0.502736 * v + 0.080375 * r + 0.056161 * Tp + 0.041063 * Ts + -0.119302      
-        dv_dt = -0.680488 * u * r + -0.134844 * u + -1.266535 * v + 0.021621 * r + -0.006550 * Tp + 0.005212 * Ts + -0.016607
-        dr_dt = -0.020507 * u * v + 0.046766 * u + 0.385833 * v + -0.780707 * r + -0.00672 * Tp + 0.00510 * Ts + -0.001752
-    
-        # x位置导数 (dx/dt)
-        dx_dt = u * np.cos(psi) - v * np.sin(psi)
-        
-        # y位置导数 (dy/dt)
-        dy_dt = u * np.sin(psi) + v * np.cos(psi)
-        
-        # 偏航角导数 (dpsi/dt)
-        dpsi_dt = r
-        
-        # 更新状态
-        self.state[0] += self.T * du_dt
-        self.state[1] += self.T * dv_dt
-        self.state[2] += self.T * dr_dt
-        self.state[3] += self.T * dx_dt
-        self.state[4] += self.T * dy_dt
-        self.state[5] += self.T * dpsi_dt
-        
-        # 数值限制和检查，防止溢出和NaN值
-        # 限制速度范围
-        self.state[0] = np.clip(self.state[0], -10.0, 10.0)  # 前向速度限制在±10 m/s
-        self.state[1] = np.clip(self.state[1], -5.0, 5.0)    # 横向速度限制在±5 m/s
-        self.state[2] = np.clip(self.state[2], -np.pi, np.pi) # 偏航角速度限制在±π rad/s
-        
-        # 限制位置范围（防止数值溢出）
-        self.state[3] = np.clip(self.state[3], -1000.0, 1000.0)  # x位置限制
-        self.state[4] = np.clip(self.state[4], -1000.0, 1000.0)  # y位置限制
-        
-        # 确保偏航角在[-pi, pi]范围内
-        self.state[5] = np.arctan2(np.sin(self.state[5]), np.cos(self.state[5]))
-        
-        # 检查NaN值，如果出现NaN则重置状态
-        if np.any(np.isnan(self.state)):
-            print("警告：检测到NaN值，重置USV状态")
-            self.state = np.zeros(6)
+        """按 NMPC 的欧拉离散顺序推进九维 ARX 状态，不裁剪预测状态。"""
+        control = np.asarray([Tp, Ts], dtype=float)
+        if not np.all(np.isfinite(control)) or not np.isfinite(self.T) or self.T <= 0:
+            raise ValueError('ARX simulation requires finite inputs and positive sampling time')
+        u, v, r, x, y, psi, du_p, dv_p, dr_p = self.state
+        common = [u, v, r, float(Tp), float(Ts), 1., du_p, dv_p, dr_p]
+        features = np.array([[v*r, *common], [u*r, *common], [u*v, *common]])
+        derivatives = np.sum(np.asarray(self._arx_coefficients)*features, axis=1)
+        next_state = self.state.copy()
+        # 与 X[k+1] = X[k] + T*f(X[k], U[k]) 一致：运动学用旧 u/v/r。
+        next_state[:3] += self.T*derivatives
+        next_state[3] += self.T*(u*np.cos(psi)-v*np.sin(psi))
+        next_state[4] += self.T*(u*np.sin(psi)+v*np.cos(psi))
+        next_state[5] += self.T*r
+        next_state[6:] = derivatives
+        if not np.all(np.isfinite(next_state)):
+            raise ValueError('ARX simulation produced a nonfinite state')
+        self.state = next_state
 
     def update_state_physics(self, Tp, Ts):
         """
@@ -1018,6 +986,7 @@ class USVDynamics:
             Tp: 左推力器推力 (N)
             Ts: 右推力器推力 (N)
         """
+        self.state[6:] = 0.
         # 获取当前状态
         u = self.state[0]
         v = self.state[1]
@@ -1095,7 +1064,7 @@ class USVDynamics:
         # 检查NaN值，如果出现NaN则重置状态
         if np.any(np.isnan(self.state)):
             print("警告：检测到NaN值，重置USV状态")
-            self.state = np.zeros(6)
+            self.reset_state()
 
     def update_state_stupid(self, goal_u, goal_psi):
         """
@@ -1105,6 +1074,7 @@ class USVDynamics:
             Tp: 左推力器推力 (N)
             Ts: 右推力器推力 (N)
         """
+        self.state[6:] = 0.
         # 获取当前状态
         u = self.state[0]
         v = self.state[1]
@@ -1151,26 +1121,25 @@ class USVDynamics:
         # 检查NaN值，如果出现NaN则重置状态
         if np.any(np.isnan(self.state)):
             print("警告：检测到NaN值，重置USV状态")
-            self.state = np.zeros(6)
+            self.reset_state()
 
     def set_state(self, state):
-        """
-        设置USV状态
-        
-        参数:
-            state: 状态向量 [u, v, r, x, y, psi]
-        """
-        self.state = np.array(state)
-    
+        """实测六维状态不继承仿真记忆；九维输入显式指定记忆初值。"""
+        value = np.asarray(state, dtype=float)
+        if value.shape not in ((6,), (9,)) or not np.all(np.isfinite(value)):
+            raise ValueError('USV state must contain six or nine finite values')
+        self.state = np.r_[value, np.zeros(3)] if value.size == 6 else value.copy()
+
     def get_state(self):
-        """
-        获取当前USV状态
-        
-        返回:
-            state: 当前状态向量 [u, v, r, x, y, psi]
-        """
+        """保持界面和控制器使用的六维状态接口，航向按实测口径归一化。"""
+        value = self.state[:6].copy()
+        value[5] = _wrap(value[5])
+        return value
+
+    def get_augmented_state(self):
+        """返回完整九维 ARX 状态副本；内部航向不裁剪，便于逐步核对预测。"""
         return self.state.copy()
-    
+
     def get_position(self):
         """
         获取当前USV位置
@@ -1187,7 +1156,7 @@ class USVDynamics:
         返回:
             psi: 当前航向角 (rad)
         """
-        return self.state[5]
+        return _wrap(self.state[5])
     
     def get_velocity(self):
         """
@@ -1237,6 +1206,7 @@ class USVControlSystem:
         self.heading_pid.angle_mode = True
         # 初始化MPC控制器
         self.mpc = MPCController(max_output=500, min_output=0)
+        self.dynamics.configure_arx(self.mpc)
         # 初始化反步法控制器
         self.backstepping = BacksteppingController(max_output=500, min_output=-500)
         # 初始化ADRC控制器
@@ -1340,6 +1310,7 @@ class USVControlSystem:
             setattr(target_mpc, attribute, value.copy() if isinstance(value, list) else value)
 
         target_mpc.copy_terminal_settings_from(source_mpc)
+        clone.dynamics.configure_arx(target_mpc)
 
         clone.backstepping.__dict__.update(self.backstepping.__dict__)
         for attribute in (
@@ -1469,7 +1440,9 @@ class USVControlSystem:
                            self.desired_heading]
             
             # 使用NMPC控制器计算控制输出
-            self.Tp, self.Ts = self.mpc.update(current_state, desired_state, self.dynamics.T,
+            prediction_state = (np.r_[current_state, self.dynamics.get_augmented_state()[6:]]
+                                if self.simulation_enabled else current_state)
+            self.Tp, self.Ts = self.mpc.update(prediction_state, desired_state, self.dynamics.T,
                                                 reference_preview=reference_preview if not obstacles else None)
         elif self.current_control == 'Backstepping':
             # 构建期望状态
