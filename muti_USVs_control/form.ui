@@ -5113,6 +5113,16 @@
             <string>螺旋线</string>
            </property>
           </item>
+          <item>
+           <property name="text">
+            <string>三叶草</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>四叶草</string>
+           </property>
+          </item>
          </widget>
          <widget class="QLabel" name="label_5">
           <property name="geometry">

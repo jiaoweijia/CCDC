@@ -1422,7 +1422,13 @@ class MainWindow(QMainWindow):
         d = round(y_offset, 2)
         w = round(omega, 3)# 保留3位小数
         
-        if traj_type == '圆形':
+        if traj_type in self.trajectory_plot.CLOVER_TYPES:
+            ax, by, cx, cy, scale = self.trajectory_plot.clover_geometry()
+            theta = f'{omega:g}t/2' if traj_type == '三叶草' else f'{omega:g}t'
+            petals = 3 if traj_type == '三叶草' else 2
+            return (f'θ={theta}; x={cx:.3f}+{ax:.3f}·cos({petals}θ)·cos(θ), '
+                    f'y={cy:.3f}+{by:.3f}·cos({petals}θ)·sin(θ) [边界适配×{scale:.3f}]')
+        elif traj_type == '圆形':
             return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t) + {d}"
         elif traj_type == '椭圆':
             return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t)/2 + {d}"
@@ -1516,6 +1522,12 @@ class MainWindow(QMainWindow):
                         exchange_biases_from[usv_id] = (x_bias, y_bias)
             self.trajectory_plot.set_exchange_control_params(exchange_enabled, exchange_time, exchange_biases, exchange_duration, exchange_biases_from)
             
+            if traj_type in self.trajectory_plot.CLOVER_TYPES:
+                self.trajectory_plot._compute_t_step()
+                self.trajectory_plot.draw_static_trajectory()
+                if not self.trajectory_plot.is_drawing:
+                    self.trajectory_plot.reset_trajectory()
+
             # 更新参数方程显示
             if hasattr(self.ui, 'ql_Equation'):
                 equation_text = self.generate_equation(traj_type, x_coeff, y_coeff, x_offset, y_offset, omega)

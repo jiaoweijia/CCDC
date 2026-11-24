@@ -160,6 +160,7 @@ class SoftTerminalPanelMixin:
                 xb, yb = start+(end-start)*fraction
             x, y = self.calculate_point(t, interval=interval*np.pi/100)
             a = self.calculate_leader_direction(t)
+            xb, yb = self.trajectory_bias(xb, yb)
             points.append([x+xb*np.cos(a)-yb*np.sin(a), y+xb*np.sin(a)+yb*np.cos(a)])
         identity = repr((usv_id, self.traj_type, self.x_coeff, self.y_coeff,
                          self.x_offset, self.y_offset, self.omega_val, self.t_step,

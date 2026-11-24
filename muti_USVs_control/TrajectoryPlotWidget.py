@@ -25,6 +25,10 @@ class TrajectoryPlotWidget(SoftTerminalPanelMixin, QWidget):
     obstacle_position_selected = Signal(float, float)  # 画布放置障碍物：(x, y)
     obstacle_placement_mode_changed = Signal(bool)     # 放置模式开关
     
+    POOL_BOUNDS = (-2.186, 2.014, -0.856, 0.908)
+    CLOVER_MARGIN = .12
+    CLOVER_TYPES = ('三叶草', '四叶草')
+
     MAX_TRAJECTORY_POINTS = 100
     animation_interval = 100  # 动画更新间隔（毫秒）
     
@@ -191,10 +195,7 @@ class TrajectoryPlotWidget(SoftTerminalPanelMixin, QWidget):
         
         # 绘制边界矩形
         # 给定的两个点：(2.342, -0.72) 和 (-1.943, 1.334)
-        min_x = min(2.014, -2.186)
-        max_x = max(2.014, -2.186)
-        min_y = min(-0.856, 0.908)
-        max_y = max(-0.856, 0.908)
+        min_x, max_x, min_y, max_y = self.POOL_BOUNDS
         
         # 矩形的四个顶点
         rect_points = [
@@ -266,6 +267,29 @@ class TrajectoryPlotWidget(SoftTerminalPanelMixin, QWidget):
         # 发出参数变更信号
         self.params_changed.emit()
     #整个轨迹系统的"位置计算器"——输入轨迹参数 t，输出虚拟领航点（参考点）在水池世界坐标系中的位置 (x, y)，单位米。
+    def clover_geometry(self, x_coeff=None, y_coeff=None, extra_reserve=0.):
+        """Fit the entire rose and rotating formation envelope, without clipping points."""
+        a = max(abs(self.x_coeff if x_coeff is None else x_coeff), .05)
+        b = max(abs(self.y_coeff if y_coeff is None else y_coeff)*.5, .05)
+        offsets = list(self.usv_offsets.values())
+        if self.exchange_control_enabled:
+            offsets += list(self.exchange_biases.values())+list(self.exchange_biases_from.values())
+        reserve = max([float(extra_reserve)]+[math.hypot(*v[:2]) for v in offsets])
+        xmin, xmax, ymin, ymax = self.POOL_BOUNDS
+        margin = self.CLOVER_MARGIN
+        scale = min(1., ((xmax-xmin)/2-margin)/(a+reserve),
+                    ((ymax-ymin)/2-margin)/(b+reserve))
+        ax, by = scale*a, scale*b
+        pad = margin+scale*reserve
+        cx = float(np.clip(self.x_offset, xmin+pad+ax, xmax-pad-ax))
+        cy = float(np.clip(self.y_offset, ymin+pad+by, ymax-pad-by))
+        return ax, by, cx, cy, scale
+
+    def trajectory_bias(self, x_bias, y_bias):
+        """Apply the same uniform fit to formation offsets as to the clover itself."""
+        scale = self.clover_geometry()[4] if self.traj_type in self.CLOVER_TYPES else 1.
+        return x_bias*scale, y_bias*scale
+
     def calculate_point(self, t, x_coeff=None, y_coeff=None, x_offset=None, y_offset=None, omega=None, interval=0.0):
         # 如果没有提供参数，使用实例变量
         if x_coeff is None:
@@ -281,7 +305,14 @@ class TrajectoryPlotWidget(SoftTerminalPanelMixin, QWidget):
             
         traj_type = self.traj_type
         
-        if traj_type == '圆形':
+        if traj_type in self.CLOVER_TYPES:
+            dx, dy = x_offset-self.x_offset, y_offset-self.y_offset
+            a, b, cx, cy, scale = self.clover_geometry(x_coeff, y_coeff, math.hypot(dx, dy))
+            theta = (omega*t+interval)*(.5 if traj_type == '三叶草' else 1.)
+            petals = 3 if traj_type == '三叶草' else 2
+            radius = np.cos(petals*theta)
+            return cx+a*radius*np.cos(theta)+scale*dx, cy+b*radius*np.sin(theta)+scale*dy
+        elif traj_type == '圆形':
             x = y_coeff * 0.6 * np.sin(omega * t + interval) + x_offset
             y = y_coeff * 0.6 * np.cos(omega * t + interval) + y_offset
         elif traj_type == '椭圆':
@@ -680,6 +711,7 @@ class TrajectoryPlotWidget(SoftTerminalPanelMixin, QWidget):
             
             # 将相对偏移量转换为全局坐标系下的偏移量
             # 基于领航者的当前方向角进行旋转变换
+            x_bias, y_bias = self.trajectory_bias(x_bias, y_bias)
             global_x_bias = x_bias * np.cos(leader_angle) - y_bias * np.sin(leader_angle)
             global_y_bias = x_bias * np.sin(leader_angle) + y_bias * np.cos(leader_angle)
             
