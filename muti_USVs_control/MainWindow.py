@@ -20,8 +20,13 @@ from DataProcessor import DataProcessor
 from MotionCapture import MotionCapture
 from JoystickManager import JoystickManager
 from TrajectoryPlotWidget import TrajectoryPlotWidget
+from ADRCPanel import ADRCPanelMixin
+from OriginalBehavior import OriginalMainMixin
+from Avoidance import ALGORITHMS
 from ModelIdentification import run_identification
 from ExcitationProtocol import ExcitationProtocol, PWM_MID, PWM_DEAD_POS, PWM_DEAD_NEG
+from PoolSafety import LIVE_POSE_MAX_AGE_S, hull_wall_clearance, NUMERICAL_CLEARANCE, PWM_NEUTRAL, PWM_MAX, input_from_pwm
+from PySide6.QtWidgets import QWidget, QComboBox, QButtonGroup, QSpinBox, QHBoxLayout, QCheckBox, QLayout
 
 
 class IdentificationWorker(QObject):
@@ -50,7 +55,7 @@ class IdentificationWorker(QObject):
 # QUiLoader.registerCustomWidget(pg.PlotWidget)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(OriginalMainMixin, ADRCPanelMixin, QMainWindow):
     """主界面类，整合所有模块"""
     
     def __init__(self):
@@ -63,10 +68,19 @@ class MainWindow(QMainWindow):
         self.config_file = Path(__file__).parent / "config.ini"
         # 在模块初始化后再加载配置，确保UI控件已准备就绪
         self.setup_modules()
+        self._setup_adrc_controls()
         self.load_config()
         self.connect_signals_slots()
         self.trajectory_plot.set_control_law(self.ui.ControlLaw_Sel.currentText())
         self.start_udp_server()
+        self._live_pulse_active=False
+        # Passive display reads mocap only; it must never enter a control/send path.
+        self._passive_pose_status = None
+        self.passive_pose_timer = QTimer(self)
+        self.passive_pose_timer.setInterval(200)
+        self.passive_pose_timer.timeout.connect(self.refresh_passive_pose_display)
+        if self.trajectory_plot.avoidance_enabled:
+            self.passive_pose_timer.start()
 
         #主线程消息zeromq
         # self.sub = ZMQClient("sub",None,zmqMember('192.168.0.104',5555),[topic_define.senson_radar.value[0]],zmqMember('192.168.0.104',5556))  #定义主管理类
@@ -77,10 +91,17 @@ class MainWindow(QMainWindow):
             # 添加舟山东福山原点坐标
         self.origin_lat = 30.317  # 北纬30.317度
         self.origin_lon = 122.375  # 东经122.375度
+        if getattr(self, 'enable_standard_encounters', True):
+            from StandardEncounterPanel import StandardEncounterPanel
+            self.standard_encounter_panel = StandardEncounterPanel(self)
+        self._update_avoidance_controls()
 
 
     def closeEvent(self, event):
         """窗口关闭事件，自动保存配置并停止动捕系统"""
+        self.stop_live_pulse('关闭软件')
+        if hasattr(self, 'passive_pose_timer'):self.passive_pose_timer.stop()
+        if hasattr(self,'trajectory_plot'):self.trajectory_plot.stop_drawing()
         # 停止动捕系统
         if hasattr(self, 'motion_capture'):
             self.motion_capture.stop()
@@ -184,7 +205,6 @@ class MainWindow(QMainWindow):
                     self.update_trajectory_params()
                     if config.has_section("NMPC_TERMINAL"):
                         self.trajectory_plot.restore_terminal_controls(dict(config["NMPC_TERMINAL"]))
-                    self.trajectory_plot.set_control_law(self.ui.ControlLaw_Sel.currentText())
                 
                 # 加载窗口配置
                 if 'WINDOW_CONFIG' in config:
@@ -227,9 +247,6 @@ class MainWindow(QMainWindow):
         """保存配置文件，参考C#反射机制自动遍历所有相关控件"""
         try:
             config = configparser.ConfigParser()
-            
-            if hasattr(self, "trajectory_plot"):
-                config["NMPC_TERMINAL"] = self.trajectory_plot.terminal_controls_config()
 
             # 获取所有UI控件
             ui_widgets = vars(self.ui)
@@ -297,6 +314,11 @@ class MainWindow(QMainWindow):
                     print(f"保存控件 {widget_name} ({widget_type}) 失败: {e}")
                     continue
             
+            # 固定会遇是临时仿真配置，不覆盖进入前的原有设置。
+            panel = getattr(self, 'standard_encounter_panel', None)
+            if panel is not None:
+                config['UI_CONFIG'].update(panel.original_config_values())
+
             # 保存窗口配置
             config['WINDOW_CONFIG'] = {
                 'width': str(self.width()),
@@ -306,6 +328,7 @@ class MainWindow(QMainWindow):
             }
             
             # 保存到文件
+            config["NMPC_TERMINAL"] = self.trajectory_plot.terminal_controls_config()
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 config.write(f)
             
@@ -342,6 +365,13 @@ class MainWindow(QMainWindow):
 
         # 避障面板预处理
         self._prepare_obstacle_panel()
+        controls=self.ui.SendCommand
+        self.controls_scroll=QScrollArea(controls.parentWidget())
+        self.controls_scroll.setWidgetResizable(True)
+        self.controls_scroll.setFrameShape(QScrollArea.NoFrame)
+        controls.parentWidget().layout().replaceWidget(controls,self.controls_scroll)
+        controls.layout().setSizeConstraint(QLayout.SetMinimumSize)
+        self.controls_scroll.setWidget(controls)
 
         # 模型辨识页：动态创建 S0-S11 激励采集按钮
         self._setup_excitation_controls()
@@ -361,6 +391,174 @@ class MainWindow(QMainWindow):
                     form.setRowVisible(row, False)
         except AttributeError:
             pass  # 旧版Qt无setRowVisible则保持可见
+
+        # [静态三算法接口 2026-11-02] One page, mutually exclusive strategies.
+        self.avoidance_checkbox = QCheckBox('启用避障')
+        self.avoidance_checkbox.setObjectName('cb_avoidance_enabled')
+        self.avoidance_checkbox.setChecked(False)
+        self.avoidance_checkbox.setToolTip('独立于控制律。取消勾选时仅运行普通循迹，不进行避障规划和池界/障碍净空检查。')
+        self.ui.cb_avoidance_enabled = self.avoidance_checkbox
+        form.insertRow(0, self.avoidance_checkbox)
+        self.static_algorithm_combo=QComboBox()
+        self.static_algorithm_combo.setObjectName('cb_static_algorithm')
+        descriptions = {
+            'apf': '在线局部人工势场：吸引力与径向斥力；生成避障参考，由所选控制律跟踪。',
+            'dwa': '在线局部动态窗口：采样线速度与角速度，预测并评价安全轨迹；由所选控制律跟踪。',
+            'corridor': '在线局部走廊约束优化：构建原轨迹附近的安全走廊，优化平滑绕行参考并接续回轨；由所选控制律跟踪。',
+        }
+        for key,label in ALGORITHMS.items():
+            self.static_algorithm_combo.addItem(label,key)
+            self.static_algorithm_combo.setItemData(self.static_algorithm_combo.count()-1,descriptions[key],Qt.ToolTipRole)
+        self.static_algorithm_combo.setCurrentIndex(2)
+        form.insertRow(1,'避障算法',self.static_algorithm_combo)
+        dynamic_row=QWidget();dynamic_layout=QHBoxLayout(dynamic_row)
+        dynamic_layout.setContentsMargins(0,0,0,0)
+        self.dynamic_mode_checkbox=QCheckBox('动态避障（仿真）')
+        self.dynamic_mode_checkbox.setToolTip('勾选后点击画布放置动态圆；位置由你指定，速度与航向随机生成。仅仿真。')
+        dynamic_layout.addWidget(self.dynamic_mode_checkbox)
+        form.insertRow(2,dynamic_row)
+        # Keep the original experiment-boat row visible as the page grows.
+        selection_grid=self.ui.SendCommand.layout()
+        selection_grid.setRowMinimumHeight(1,34)
+        self.ui.label_3.setMinimumHeight(24)
+        for i in range(1,6):getattr(self.ui,f'cb_USV_{i}').setMinimumHeight(24)
+        self.single_vessel_group=QButtonGroup(self)
+        self.single_vessel_group.setExclusive(False)
+        for i in range(1,6):
+            self.single_vessel_group.addButton(getattr(self.ui,f'cb_USV_{i}'),i)
+            for name in (f'sb_X_bias_{i}',f'sb_Y_bias_{i}',f'sb_Interval_Data_{i}'):
+                getattr(self.ui,name).setEnabled(True)
+                getattr(self.ui,name).setToolTip('单船对比不使用编队偏置；原配置数值保留。')
+        self.ui.cb_exchange_control.setEnabled(True)
+        self.single_vessel_mode_checkbox=QCheckBox('单船模式（取消可恢复多船选择及偏置）')
+        self.single_vessel_mode_checkbox.setChecked(False)
+        self.single_vessel_mode_checkbox.toggled.connect(self.change_vessel_selection_mode)
+        form.addRow(self.single_vessel_mode_checkbox)
+        self.static_log_button=QPushButton('导出静态实验日志')
+        form.addRow(self.static_log_button)
+        self.mocap_obstacle_checkbox=QCheckBox('动捕障碍 obs1（Body_5，直径92mm）')
+        self.ui.cb_obs0.setText('obs1')
+        self.mocap_obstacle_checkbox.setToolTip('停桨时更新位置；实验中固定规划中心，定位丢失或移出1cm包络时停桨。球须位于瓶盖中心，瓶子竖直固定。')
+        self.mocap_obstacle_checkbox.toggled.connect(lambda _:self.refresh_mocap_obstacle())
+        form.addRow(self.mocap_obstacle_checkbox)
+        pulse_row=QWidget();pulse_layout=QHBoxLayout(pulse_row);pulse_layout.setContentsMargins(0,0,0,0)
+        self.live_pulse_pwm=QSpinBox();self.live_pulse_pwm.setObjectName('live_pulse_pwm')
+        self.live_pulse_pwm.setRange(PWM_NEUTRAL,PWM_DEAD_POS+20);self.live_pulse_pwm.setValue(PWM_NEUTRAL)
+        self.live_pulse_pwm.setToolTip('双桨同一PWM；默认1500停桨。本轮仅开放低档短测，不是硬件额定范围。')
+        self.live_pulse_duration=QComboBox()
+        self.live_pulse_duration.setObjectName('live_pulse_duration')
+        self.live_pulse_duration.addItem('0.3秒',.3);self.live_pulse_duration.addItem('0.5秒',.5)
+        self.live_pulse_duration.setToolTip('短推名义时长；默认0.3秒，操作员可选择0.5秒。Qt时序并非硬实时。')
+        self.live_pulse_button=QPushButton('短时采样')
+        self.live_pulse_button.setToolTip('先记录1秒中位基线，按所选时长点动，再回中位记录2秒；默认1500全程请求停桨。')
+        self.live_pulse_button.clicked.connect(self.toggle_live_pulse)
+        self.live_pulse_stop=QPushButton('停桨');self.live_pulse_stop.setEnabled(False)
+        self.live_pulse_stop.clicked.connect(lambda:self.stop_live_pulse('手动停止'))
+        pulse_layout.addWidget(self.live_pulse_pwm);pulse_layout.addWidget(self.live_pulse_duration);pulse_layout.addWidget(self.live_pulse_button);pulse_layout.addWidget(self.live_pulse_stop)
+        form.addRow('实船点动PWM',pulse_row)
+
+    def toggle_live_pulse(self):
+        if not self.trajectory_plot.avoidance_enabled:
+            return
+        """Explicit operator-triggered low-range test, independent of APF/NMPC."""
+        if getattr(self,'_live_pulse_active',False):
+            self.stop_live_pulse('手动停止');return
+        try:
+            if not self.ui.rb_Real_ship.isChecked():raise ValueError('点动采样请先选择实船模式')
+            if self.trajectory_plot.is_drawing or getattr(self,'joystick_active',False) or getattr(self,'excitation_running',False):
+                raise ValueError('请先停止自动实验、遥控和激励采集，再进行点动采样')
+            keys=[f'USV{i}' for i in range(1,6) if getattr(self.ui,f'cb_USV_{i}').isChecked()]
+            if len(keys)!=1:raise ValueError('点动采样需要且只选择一条船')
+            key=keys[0]
+            if not self.usv_manager.is_usv_connected(key):raise ValueError(f'{key}未连接')
+            pwm=self.live_pulse_pwm.value();base=self.trajectory_plot.base_positive
+            if not PWM_NEUTRAL<=pwm<=min(PWM_MAX,base+20):raise ValueError('本轮点动PWM超过低档测试范围')
+            duration=self.live_pulse_duration.currentData()
+            if duration not in (.3,.5):raise ValueError('点动时长仅支持0.3或0.5秒')
+            sample=self.motion_capture.get_live_sample(key,LIVE_POSE_MAX_AGE_S)
+            if pwm!=PWM_NEUTRAL:self.trajectory_plot._check_live_path(np.asarray(sample['state'])[None,3:5])
+            self._live_pulse_key=key;self._live_pulse_rows=[]
+            self._live_pulse_scene=dict(kind='live_low_range_pulse',usv_id=key,pwm=[pwm,pwm],
+                neutral_check=pwm==PWM_NEUTRAL,
+                baseline_s=1.,pulse_s=duration,coast_s=2.,input_convention='deadzone_offset',
+                deadzone_positive=base,deadzone_negative=self.trajectory_plot.base_nagitive,
+                note='commanded PWM is not measured thrust; telemetry is not an execution acknowledgement')
+            self._live_pulse_disabled=[]
+            for widget in (self.ui.StartExpButton,self.ui.USV_Send,self.ui.bt_USV_Remote,
+                    self.ui.rb_Real_ship,self.ui.rb_Simulated_ship,getattr(self,'bt_excitation',None),
+                    *(getattr(self.ui,f'cb_USV_{i}') for i in range(1,6))):
+                if widget is not None:
+                    self._live_pulse_disabled.append((widget,widget.isEnabled()));widget.setEnabled(False)
+            self.command_manager.arm_live([key])
+            self._live_pulse_session=self.command_manager._live_stop
+            self._live_pulse_started=time.monotonic();self._live_pulse_active=True
+            self.live_pulse_pwm.setEnabled(False);self.live_pulse_button.setEnabled(False);self.live_pulse_stop.setEnabled(True)
+            self.live_pulse_duration.setEnabled(False)
+            self._live_pulse_timer=QTimer(self);self._live_pulse_timer.setInterval(100)
+            self._live_pulse_timer.timeout.connect(self._live_pulse_tick)
+            self._live_pulse_tick()
+            if self._live_pulse_active:self._live_pulse_timer.start()
+        except (ValueError,RuntimeError,KeyError) as error:
+            self.stop_live_pulse(str(error))
+            self.statusBar().showMessage(str(error));self.ui.USVsConnectState.appendPlainText(str(error))
+
+    def _live_pulse_tick(self):
+        if not getattr(self,'_live_pulse_active',False):return
+        try:
+            key=self._live_pulse_key;elapsed=time.monotonic()-self._live_pulse_started
+            if (self.command_manager._live_stop is not self._live_pulse_session
+                    or self.command_manager._live_stop.is_set() or self.command_manager.live_fault):
+                raise ValueError('点动控制会话已停止或超时')
+            if self.trajectory_plot.is_drawing or getattr(self,'joystick_active',False) or getattr(self,'excitation_running',False):
+                raise ValueError('其他控制入口已启用，点动采样结束')
+            if not self.usv_manager.is_usv_connected(key):raise ValueError('点动船连接已断开')
+            pulse_end=self._live_pulse_scene['baseline_s']+self._live_pulse_scene['pulse_s']
+            if elapsed>=pulse_end+self._live_pulse_scene['coast_s']:self.stop_live_pulse('完成',completed=True);return
+            sample=self.motion_capture.get_live_sample(key,LIVE_POSE_MAX_AGE_S)
+            if not self._live_pulse_scene['neutral_check']:
+                self.trajectory_plot._check_live_path(np.asarray(sample['state'])[None,3:5])
+            phase='baseline' if elapsed<self._live_pulse_scene['baseline_s'] else 'pulse' if elapsed<pulse_end else 'coast'
+            pwm=self._live_pulse_scene['pwm'][0] if phase=='pulse' else PWM_NEUTRAL
+            offset=input_from_pwm(pwm,self._live_pulse_scene['deadzone_positive'],self._live_pulse_scene['deadzone_negative'])
+            # Reuse only the short safety predictor; never integrate actual boat position.
+            control=self.usv_manager.get_control_system(key)
+            if control is None:raise ValueError('点动船控制器不可用')
+            import copy
+            prediction=copy.deepcopy(control.dynamics);prediction.set_state(sample['state'])
+            prediction.previous_arx_derivatives=np.zeros(3)
+            points=[prediction.get_state()[3:5].copy()]
+            for _ in range(2):prediction.update_state(offset,offset);points.append(prediction.get_state()[3:5].copy())
+            if not self._live_pulse_scene['neutral_check']:self.trajectory_plot._check_live_path(points)
+            if not self.command_manager.send_control_command(key,pwm,pwm):raise ValueError('点动命令发送失败')
+            reported=self.usv_battery_data.get(key,{})
+            self._live_pulse_rows.append(dict(elapsed_s=elapsed,phase=phase,measurement=sample,
+                hull_wall_clearance_m=float(hull_wall_clearance(np.asarray(sample['state'])[3:5])),
+                commanded_pwm=[pwm,pwm],model_inputs=[offset,offset],reported_pwm=reported.get('reported_pwm'),
+                telemetry_age_s=time.time()-reported['received_at'] if reported.get('received_at') is not None else None))
+            self.statusBar().showMessage(f'{key}点动采样：{phase}，PWM={pwm}，{elapsed:.1f}s')
+        except (ValueError,RuntimeError,KeyError) as error:self.stop_live_pulse(str(error))
+
+    def stop_live_pulse(self, reason='停止', completed=False):
+        if not getattr(self,'_live_pulse_active',False):return
+        self._live_pulse_active=False
+        self._live_pulse_timer.stop()
+        self._live_pulse_timer.deleteLater()
+        self.command_manager.disarm_live()
+        for widget,enabled in self._live_pulse_disabled:widget.setEnabled(enabled)
+        self.live_pulse_pwm.setEnabled(True);self.live_pulse_button.setEnabled(True);self.live_pulse_stop.setEnabled(False)
+        self.live_pulse_duration.setEnabled(True)
+        try:
+            folder=Path(getattr(self,'live_pulse_directory',Path(__file__).resolve().parent/'artifacts'/'live_pulses'))
+            folder.mkdir(parents=True,exist_ok=True)
+            from datetime import datetime
+            target=folder/('pulse_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.json')
+            target.write_text(json.dumps(dict(scene=self._live_pulse_scene,completed=completed,reason=reason,
+                rows=self._live_pulse_rows,stop_requested_pwm=[1500,1500],watchdog_fault=self.command_manager.live_fault),
+                ensure_ascii=False,indent=2),encoding='utf8')
+            self._last_live_pulse_path=str(target)
+            message=f'点动采样已停桨：{reason}；日志：{target}'
+        except OSError as error:message=f'点动采样已停桨，日志保存失败：{error}'
+        self.statusBar().showMessage(message);self.ui.USVsConnectState.appendPlainText(message)
 
     def setup_modules(self):
         """初始化各个模块"""
@@ -399,6 +597,13 @@ class MainWindow(QMainWindow):
 
         # 创建轨迹绘制组件，直接传递USVManager实例
         self.trajectory_plot = TrajectoryPlotWidget(self.usv_manager, self.command_manager, self.motion_capture)
+        # Archive cached boat status with its reception time; not an actuator acknowledgement.
+        self.trajectory_plot.live_status_provider=lambda key:dict(self.usv_battery_data.get(key,{}))
+        self.trajectory_plot.set_single_vessel_mode(False)
+        self.dynamic_mode_checkbox.toggled.connect(self.trajectory_plot.set_dynamic_avoidance)
+        self.trajectory_plot.safety_fault.connect(self.show_experiment_error)
+        self.trajectory_plot.navigation_status.connect(self.statusBar().showMessage)
+        self.trajectory_plot.navigation_status.connect(self.ui.USVsConnectState.appendPlainText)
         
         # 连接TrajectoryPlotWidget的usv_state_updated信号到update_usv_state方法
         self.trajectory_plot.usv_state_updated.connect(self.update_usv_state)
@@ -487,6 +692,8 @@ class MainWindow(QMainWindow):
 
     def toggle_excitation_protocol(self):
         """激励采集按钮：未运行则开始 S0-S11；运行中再点即急停"""
+        if getattr(self,'_live_pulse_active',False):
+            self.stop_live_pulse('切换激励入口，点动已取消');return
         if self.excitation_running:
             self._stop_excitation(aborted=True)
         else:
@@ -809,8 +1016,8 @@ class MainWindow(QMainWindow):
         self.ui.sb_param_d.valueChanged.connect(self.update_trajectory_params)
         self.ui.sb_param_w.valueChanged.connect(self.update_trajectory_params)
         # form.ui中没有sb_param_speed控件时跳过连接，否则启动会报AttributeError
-        # if hasattr(self.ui, 'sb_param_speed'):
-        #     self.ui.sb_param_speed.valueChanged.connect(self.update_trajectory_params)
+        if hasattr(self.ui, 'sb_param_speed'):
+            self.ui.sb_param_speed.valueChanged.connect(self.update_trajectory_params)
 
         # 连接轨迹周期控制单选按钮信号
         self.ui.rb_Single_turn.toggled.connect(lambda checked: self.trajectory_plot.set_loop_type("single") if checked else None)
@@ -840,6 +1047,21 @@ class MainWindow(QMainWindow):
         self.trajectory_plot.obstacle_placement_mode_changed.connect(
             self.update_obstacle_placement_button)
         self.ui.bt_clear_obstacles.clicked.connect(self.clear_obstacles)
+        self.trajectory_plot.obstacles_changed.connect(self.update_obstacle_count)
+        self.trajectory_plot.obstacle_removed.connect(
+            lambda obs_id: self.ui.USVsConnectState.appendPlainText(f"已删除障碍物: {obs_id}"))
+        self.trajectory_plot.obstacle_removed.connect(
+            lambda obs_id:self.mocap_obstacle_checkbox.setChecked(False) if obs_id=='obs1' else None)
+        self.ui.bt_add_obstacle.setToolTip("放置模式下左键添加；右键点击障碍物逐个删除；Esc结束放置")
+        self.trajectory_plot.plot_widget.setToolTip("放置模式下左键添加障碍物；右键点击已有障碍物可单独删除（实验停止后）")
+        self.static_algorithm_combo.currentIndexChanged.connect(self.change_static_algorithm)
+        self.avoidance_checkbox.toggled.connect(self.change_avoidance_mode)
+        self.trajectory_plot.trajectory_started.connect(self.on_static_run_status)
+        self.static_log_button.clicked.connect(self.export_static_experiment)
+        self.trajectory_plot.navigation_status.connect(self.show_static_algorithm_status)
+        self.change_static_algorithm(self.static_algorithm_combo.currentIndex())
+        self.change_avoidance_mode(self.avoidance_checkbox.isChecked())
+
         
         # 连接USV复选框与偏移量控件信号
         for i in range(1, 6):
@@ -983,9 +1205,6 @@ class MainWindow(QMainWindow):
             guidance_law: 选择的制导率名称
         """
         print(f"选择的制导率: {guidance_law}")
-        # 同步到管理器，保证之后才注册的船也使用当前选择
-        if hasattr(self, 'usv_manager'):
-            self.usv_manager.set_law(guidance_law, self.ui.ControlLaw_Sel.currentText())
         # 确保trajectory_plot已初始化并设置了制导率
         if hasattr(self, 'trajectory_plot') and hasattr(self.trajectory_plot, 'set_guidance_law'):
             self.trajectory_plot.set_guidance_law(guidance_law)
@@ -998,9 +1217,6 @@ class MainWindow(QMainWindow):
             control_law: 选择的控制率名称
         """
         print(f"选择的控制率: {control_law}")
-        # 同步到管理器，保证之后才注册的船也使用当前选择
-        if hasattr(self, 'usv_manager'):
-            self.usv_manager.set_law(self.ui.GuidenceLaw_Sel.currentText(), control_law)
         # 确保trajectory_plot已初始化并设置了控制率
         if hasattr(self, 'trajectory_plot') and hasattr(self.trajectory_plot, 'set_control_law'):
             self.trajectory_plot.set_control_law(control_law)
@@ -1026,6 +1242,8 @@ class MainWindow(QMainWindow):
     
     def toggle_joystick_control(self):
         """切换摇杆控制开关"""
+        if getattr(self,'_live_pulse_active',False):
+            self.stop_live_pulse('切换遥控入口，点动已取消');return
         if hasattr(self, 'joystick_active') and self.joystick_active:
             # 关闭摇杆控制
             self.joystick_manager.stop()
@@ -1092,12 +1310,69 @@ class MainWindow(QMainWindow):
         self.send_control_command(pwm1, pwm2)
     
     def start_trajectory_drawing(self):
-        """开始/停止绘制轨迹（连接StartExpButton）"""
-        # 设置USV的制导率和控制率
+        if not self.trajectory_plot.avoidance_enabled:
+            return self._original_start_trajectory_drawing()
+        """单船在线局部避障直接初始化，不预跑整圈。"""
+        self.stop_live_pulse('切换到自动实验')
+        if self.trajectory_plot.is_drawing:
+            self.trajectory_plot.stop_drawing()
+            if not self.ui.rb_Simulated_ship.isChecked():self.send_emergency_stop_command()
+            return
+        self.ui.StartExpButton.setEnabled(False)
+        self.ui.StartExpButton.setText('正在初始化…')
+        self.statusBar().showMessage('正在初始化控制器…')
+        try:
+            self._configure_experiment_start()
+            self._start_trajectory_checked(configured=True)
+        except Exception as error:
+            self.trajectory_plot.stop_drawing()
+            self.show_experiment_error('实验未启动：'+str(error))
+        finally:
+            self.ui.StartExpButton.setEnabled(True)
+
+    def _configure_experiment_start(self):
+        self.trajectory_plot.set_avoidance_enabled(self.avoidance_checkbox.isChecked())
+        panel = getattr(self, 'standard_encounter_panel', None)
+        if self.avoidance_checkbox.isChecked() and panel is not None and panel.active:
+            panel.prepare_start()
+        if self.avoidance_checkbox.isChecked() and self.dynamic_mode_checkbox.isChecked():
+            if not self.ui.rb_Simulated_ship.isChecked():
+                raise ValueError('动态避障目前只支持仿真，请选择“仿真”')
+            if not self.trajectory_plot.dynamic_contacts:
+                raise ValueError('请先点击“点击画布放置”，手动添加至少一个动态圆障碍')
+        self.trajectory_plot.set_dynamic_avoidance(self.avoidance_checkbox.isChecked() and self.dynamic_mode_checkbox.isChecked())
+        if (self.avoidance_checkbox.isChecked() and self.ui.rb_Real_ship.isChecked() and self.static_algorithm_combo.currentData() in ('dwa','corridor')
+                and ((self.static_algorithm_combo.currentData()=='dwa' and self.trajectory_plot.traj_type=='椭圆') or
+                     (self.trajectory_plot.traj_type in ('椭圆','8字形') and self.trajectory_plot.get_obstacles()))
+                and self.ui.sb_param_speed.value()>.10):
+            previous=self.ui.sb_param_speed.blockSignals(True)
+            try:self.ui.sb_param_speed.setValue(.10)
+            finally:self.ui.sb_param_speed.blockSignals(previous)
+            self.trajectory_plot.desired_tracking_speed=.10
+            self.trajectory_plot._compute_t_step()
+        if self.avoidance_checkbox.isChecked():
+            self.refresh_mocap_obstacle(strict=True)
         self.usv_manager.set_law(self.ui.GuidenceLaw_Sel.currentText(), self.ui.ControlLaw_Sel.currentText())
-        tracking_mode = self.ui.TestProject_Sel.currentText()
-        self.trajectory_plot.set_tracking_mode(tracking_mode)
+        self.trajectory_plot.set_tracking_mode(self.ui.TestProject_Sel.currentText())
         self.trajectory_plot.enable_dynamics(self.ui.rb_Simulated_ship.isChecked())
+
+    def show_experiment_error(self, message):
+        """错误同时显示在日志、状态栏和非模态提示中，不能只藏在日志页。"""
+        self.ui.USVsConnectState.appendPlainText(str(message))
+        if not self.ui.rb_Simulated_ship.isChecked():self.send_emergency_stop_command()
+        self.statusBar().showMessage(str(message))
+        self.ui.StartExpButton.setText('开始实验')
+        if getattr(self,'_experiment_error_box',None) is not None:self._experiment_error_box.close()
+        self._experiment_error_box=QMessageBox(QMessageBox.Critical,'实验未启动或已停止',str(message),QMessageBox.Ok,self)
+        self._experiment_error_box.setAttribute(Qt.WA_DeleteOnClose)
+        self._experiment_error_box.finished.connect(lambda *_:setattr(self,'_experiment_error_box',None))
+        self._experiment_error_box.show()
+
+    def _start_trajectory_checked(self, prepared_signature=None, configured=False):
+        """完成初始化和几何检查后才显示开始成功。"""
+        if not configured:
+            self._configure_experiment_start()
+        tracking_mode = self.ui.TestProject_Sel.currentText()
         
         # RTracking模式：设置返航点，且只用选中的测试USV
         if tracking_mode == 'RTracking':
@@ -1109,25 +1384,22 @@ class MainWindow(QMainWindow):
             # if test_usv:
             #     self.trajectory_plot.set_usvs({test_usv: (0.0, 0.0, 0.0)})
         
-        if hasattr(self, 'trajectory_plot'):
-            if self.trajectory_plot.is_drawing:
-                # 如果正在绘制，则停止绘制
-                self.trajectory_plot.stop_drawing()
-                if not self.ui.rb_Simulated_ship.isChecked():
-                    self.send_emergency_stop_command()
-                self.ui.StartExpButton.setText("开始实验")
-                self.ui.StartExpButton.setStyleSheet("background-color: rgb(255, 255, 255);")
-                self.ui.USVsConnectState.appendPlainText("停止实验")
-            else:              
-                self.trajectory_plot.start_drawing()
-                self.ui.StartExpButton.setText("停止实验")
-                self.ui.StartExpButton.setStyleSheet("background-color: rgb(255, 0, 0);")
-                self.ui.USVsConnectState.appendPlainText("开始实验")
+        self.trajectory_plot.start_drawing(prepared_signature=prepared_signature)
+        self.ui.StartExpButton.setText("停止实验")
+        self.ui.StartExpButton.setStyleSheet("background-color: rgb(255, 0, 0);")
+        self.ui.USVsConnectState.appendPlainText("开始实验")
+        runtime_note=''
+        plot=self.trajectory_plot
+        if plot.avoidance_enabled and plot.static_algorithm in ('dwa','corridor') and not plot.dynamics_enabled and plot.get_obstacles():
+            source=plot._online_controller()
+            build=getattr(source,'live_execution_parameters',{}).get('runtime_build')
+            if build:runtime_note=(' | DWA紧凑绕障版：' if plot.static_algorithm=='dwa' else ' | LCCO实船版：')+build
+        self.statusBar().showMessage(('避障运行中：'+self.static_algorithm_combo.currentText()+runtime_note)
+                                     if plot.avoidance_enabled else '普通循迹运行中（避障未启用）')
+        panel = getattr(self, 'standard_encounter_panel', None)
+        if panel is not None and panel.active:
+            panel.after_start()
     
-    def _on_terminal_control_failed(self, reason):
-        self.ui.USVsConnectState.appendPlainText('NMPC停止：'+reason)
-        if not self.ui.rb_Simulated_ship.isChecked():
-            self.send_emergency_stop_command()
 
     def reset_trajectory_drawing(self):
         """重置轨迹（连接ResetCurveButton）"""
@@ -1172,11 +1444,13 @@ class MainWindow(QMainWindow):
         """打开或结束画布放置障碍物模式。"""
         if not hasattr(self, 'trajectory_plot'):
             return
+        if self.trajectory_plot.is_drawing:
+            return
         enabled = not self.trajectory_plot.obstacle_placement_mode
         self.trajectory_plot.set_obstacle_placement_mode(enabled)
         if enabled:
             self.ui.USVsConnectState.appendPlainText(
-                "障碍物放置模式：点击轨迹画布添加，可连续放置；按 Esc 或再次点击按钮退出")
+                "障碍物放置模式：左键添加，右键点击障碍物单独删除；按 Esc 或再次点击按钮退出")
         else:
             self.ui.USVsConnectState.appendPlainText("已结束障碍物放置")
 
@@ -1193,10 +1467,26 @@ class MainWindow(QMainWindow):
         """按用户在轨迹画布上点击的位置添加障碍物。"""
         if not hasattr(self, 'trajectory_plot'):
             return
+        if self.trajectory_plot.is_drawing:
+            return
         shape_text = self.ui.cb_obs_shape.currentText()
         shape = 'circle' if shape_text == '圆形' else 'rectangle'
         radius = self.ui.sb_obs_radius.value()
         height = self.ui.sb_obs_height.value()
+        if self.dynamic_mode_checkbox.isChecked():
+            if not self.ui.rb_Simulated_ship.isChecked():
+                self.show_experiment_error('动态圆障碍仅用于仿真，请先选择“仿真”')
+                return
+            if shape!='circle':
+                self.show_experiment_error('动态障碍只支持圆形，请先将形状改为“圆形”')
+                return
+            try:contact=self.trajectory_plot.add_dynamic_obstacle(x,y,radius)
+            except ValueError as error:
+                self.show_experiment_error(str(error));return
+            self.ui.USVsConnectState.appendPlainText(
+                f'添加动态圆 {contact.obs_id}: 中心({x:.2f},{y:.2f}) 半径{radius:.2f}m，'
+                f'速度{contact.speed:.3f}m/s，航向{contact.heading:.2f}rad')
+            return
         if shape == 'circle':
             obs_id = self.trajectory_plot.add_obstacle('circle', x, y, radius=radius)
             self.ui.USVsConnectState.appendPlainText(
@@ -1206,16 +1496,130 @@ class MainWindow(QMainWindow):
                 'rectangle', x, y, width=radius, height=height)
             self.ui.USVsConnectState.appendPlainText(
                 f"添加矩形障碍物: 中心({x:.2f}, {y:.2f}) 宽={radius:.2f} 高={height:.2f}m  ID={obs_id}")
-        count = self.trajectory_plot.get_obstacle_count()
+
+    def update_obstacle_count(self, count):
         self.ui.ql_obs_count.setText(f"当前障碍物: {count} 个")
 
     def clear_obstacles(self):
         """清除所有障碍物（连接bt_clear_obstacles）"""
         if hasattr(self, 'trajectory_plot'):
+            if self.trajectory_plot.is_drawing:
+                return
+            self.mocap_obstacle_checkbox.setChecked(False)
             self.trajectory_plot.set_obstacle_placement_mode(False)
             self.trajectory_plot.clear_obstacles()
-            self.ui.ql_obs_count.setText("当前障碍物: 0 个")
-            self.ui.USVsConnectState.appendPlainText("已清除所有障碍物")
+            self.ui.USVsConnectState.appendPlainText("已清除所有静态与动态障碍物")
+
+    def change_vessel_selection_mode(self, enabled):
+        enabled = bool(enabled and self.trajectory_plot.avoidance_enabled)
+        if self.trajectory_plot.is_drawing:return
+        buttons=self.single_vessel_group.buttons()
+        chosen=self.single_vessel_group.checkedButton() or buttons[0]
+        self.single_vessel_group.setExclusive(False)
+        if enabled:
+            for button in buttons:button.setChecked(button is chosen)
+        self.single_vessel_group.setExclusive(enabled)
+        self.trajectory_plot.set_single_vessel_mode(enabled)
+        for i in range(1,6):
+            for name in (f'sb_X_bias_{i}',f'sb_Y_bias_{i}',f'sb_Interval_Data_{i}'):
+                getattr(self.ui,name).setEnabled(not enabled)
+        self.ui.cb_exchange_control.setEnabled(not enabled)
+        self.update_trajectory_params()
+
+    def change_static_algorithm(self,index):
+        """[静态三算法接口 2026-11-02] Never change an algorithm during a run."""
+        key=self.static_algorithm_combo.itemData(index)
+        try:
+            self.trajectory_plot.set_static_algorithm(key)
+        except ValueError as error:
+            self.static_algorithm_combo.blockSignals(True)
+            self.static_algorithm_combo.setCurrentIndex(self.static_algorithm_combo.findData(self.trajectory_plot.static_algorithm))
+            self.static_algorithm_combo.blockSignals(False)
+            self.statusBar().showMessage(str(error))
+
+    def change_avoidance_mode(self, enabled):
+        previous = self.trajectory_plot.avoidance_enabled
+        if enabled and not previous:
+            self._plain_selection_state = ([getattr(self.ui,f'cb_USV_{i}').isChecked() for i in range(1,6)],
+                                           self.ui.cb_exchange_control.isChecked())
+        try:
+            panel = getattr(self, 'standard_encounter_panel', None)
+            if not enabled and panel is not None and panel.active:
+                panel.restore()
+            self.trajectory_plot.set_avoidance_enabled(enabled)
+        except ValueError as error:
+            blocked = self.avoidance_checkbox.blockSignals(True)
+            self.avoidance_checkbox.setChecked(self.trajectory_plot.avoidance_enabled)
+            self.avoidance_checkbox.blockSignals(blocked)
+            self.statusBar().showMessage(str(error))
+            return
+        self.command_manager.set_avoidance_enabled(enabled)
+        self.motion_capture.avoidance_enabled = bool(enabled)
+        self.usv_manager.avoidance_enabled = bool(enabled)
+        self.single_vessel_mode_checkbox.setChecked(bool(enabled))
+        self.change_vessel_selection_mode(bool(enabled))
+        if not enabled and previous and hasattr(self, '_plain_selection_state'):
+            boats, exchange = self._plain_selection_state
+            for i, checked in enumerate(boats,1):
+                button=getattr(self.ui,f'cb_USV_{i}')
+                blocked=button.blockSignals(True);button.setChecked(checked);button.blockSignals(blocked)
+            self.ui.cb_exchange_control.setChecked(exchange)
+            self.update_trajectory_params()
+        if hasattr(self, 'passive_pose_timer'):
+            if enabled:self.passive_pose_timer.start()
+            else:self.passive_pose_timer.stop()
+        if not enabled:
+            self.dynamic_mode_checkbox.setChecked(False)
+            self.mocap_obstacle_checkbox.setChecked(False)
+        self._update_avoidance_controls()
+        self._passive_pose_status = None
+        self.statusBar().showMessage('避障已启用，控制律保持独立选择' if enabled else '普通循迹模式：避障未启用')
+
+    def _update_avoidance_controls(self):
+        available = self.avoidance_checkbox.isChecked() and not self.trajectory_plot.is_drawing
+        for widget in (self.static_algorithm_combo, self.dynamic_mode_checkbox, self.mocap_obstacle_checkbox,
+                       self.static_log_button, self.ui.bt_add_obstacle, self.ui.bt_clear_obstacles,
+                       self.ui.cb_obs_shape, self.ui.sb_obs_radius, self.ui.sb_obs_height,
+                       self.single_vessel_mode_checkbox, self.live_pulse_button,
+                       self.live_pulse_pwm, self.live_pulse_duration):
+            widget.setEnabled(available)
+        panel = getattr(self, 'standard_encounter_panel', None)
+        if panel is not None:
+            panel.encounter.setEnabled(available)
+            panel.load_button.setEnabled(available)
+            panel.curve.setEnabled(available and panel.encounter.currentData() != 'manual')
+
+    def show_static_algorithm_status(self,message):
+        """运行告警与导出结果保留在状态栏和日志，不在算法栏常驻说明。"""
+        message=str(message)
+        self.statusBar().showMessage(message)
+        if message:self.ui.USVsConnectState.appendPlainText(message)
+
+    def on_static_run_status(self,status):
+        running=status=='started'
+        self.avoidance_checkbox.setEnabled(not running)
+        if not self.trajectory_plot.avoidance_enabled:
+            self._update_avoidance_controls()
+            return
+        self.static_algorithm_combo.setEnabled(not running)
+        self.dynamic_mode_checkbox.setEnabled(not running)
+        self.static_log_button.setEnabled(not running)
+        self.single_vessel_mode_checkbox.setEnabled(not running)
+        self.mocap_obstacle_checkbox.setEnabled(not running)
+        for button in self.single_vessel_group.buttons():button.setEnabled(not running)
+        for widget in (self.ui.bt_add_obstacle, self.ui.bt_clear_obstacles,
+                       self.ui.cb_obs_shape, self.ui.sb_obs_radius, self.ui.sb_obs_height):
+            widget.setEnabled(not running)
+        if running:
+            self.trajectory_plot.set_obstacle_placement_mode(False)
+        self._update_avoidance_controls()
+
+    def export_static_experiment(self):
+        if self.trajectory_plot.is_drawing:return
+        path,_=QFileDialog.getSaveFileName(self,'导出静态实验日志','static_experiment.json','JSON (*.json)')
+        if path:
+            try:self.trajectory_plot.export_static_log(path);self.show_static_algorithm_status('已导出：'+path)
+            except (OSError,ValueError,TypeError) as error:self.show_static_algorithm_status('导出失败：'+str(error))
 
     def _parse_usv_id(self, content):
         """解析USV ID消息"""
@@ -1317,6 +1721,11 @@ class MainWindow(QMainWindow):
             'led_right': led_right,
             'led': led_text
         }
+        self.usv_battery_data[usv_id]['received_at']=time.time()
+        try:
+            reported=[float(content['pwml']),float(content['pwmr'])]
+            if np.isfinite(reported).all():self.usv_battery_data[usv_id]['reported_pwm']=reported
+        except (KeyError,ValueError,TypeError):pass
 
         self._update_battery_label(usv_id, battery_voltage)
         self._update_led_label(usv_id, led_text)
@@ -1379,6 +1788,10 @@ class MainWindow(QMainWindow):
         
     def handle_motion_capture_status(self, usv_id, connected):
         """处理动捕连接状态变化，设置USV checkbox勾选状态"""
+        if usv_id=='obs1':
+            self.ui.cb_obs0.setChecked(connected)
+            self.ui.cb_obs0.setToolTip('obs1 / Body_5；矿泉水瓶障碍定位')
+            return
         # 获取对应的checkbox控件名称
         usv_num = usv_id.replace("USV", "")
         checkbox_name = f"cb_body{usv_num}"
@@ -1415,21 +1828,20 @@ class MainWindow(QMainWindow):
             print(f"未找到IP地址 {usv_id} 对应的USV记录")
         
     def generate_equation(self, traj_type, x_coeff, y_coeff, x_offset, y_offset, omega):
+        if not self.trajectory_plot.avoidance_enabled:
+            return self._clover_generate_equation(traj_type, x_coeff, y_coeff, x_offset, y_offset, omega)
         """根据轨迹类型和参数生成方程文本"""
+        if traj_type in self.trajectory_plot.CLOVER_TYPES:
+            return self._clover_generate_equation(traj_type, x_coeff, y_coeff, x_offset, y_offset, omega)
         a = round(x_coeff, 2)
         b = round(y_coeff, 2)
         c = round(x_offset, 2)
         d = round(y_offset, 2)
         w = round(omega, 3)# 保留3位小数
         
-        if traj_type in self.trajectory_plot.CLOVER_TYPES:
-            ax, by, cx, cy, scale = self.trajectory_plot.clover_geometry()
-            theta = f'{omega:g}t/2' if traj_type == '三叶草' else f'{omega:g}t'
-            petals = 3 if traj_type == '三叶草' else 2
-            return (f'θ={theta}; x={cx:.3f}+{ax:.3f}·cos({petals}θ)·cos(θ), '
-                    f'y={cy:.3f}+{by:.3f}·cos({petals}θ)·sin(θ) [边界适配×{scale:.3f}]')
-        elif traj_type == '圆形':
-            return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t) + {d}"
+        if traj_type == '圆形':
+            radius=round(y_coeff*.6,3)
+            return f"x = {radius}·sin({w}t) + {c}, y = {radius}·cos({w}t) + {d}"
         elif traj_type == '椭圆':
             return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t)/2 + {d}"
         elif traj_type == '8字形':
@@ -1437,15 +1849,17 @@ class MainWindow(QMainWindow):
         elif traj_type == '螺旋线':
             return f"x = {a}·0.1t·cos({w}t) + {c}, y = {b}·0.1t·sin({w}t) + {d}"
         elif traj_type == 'SIN':
-            return f"y = {a}/10·sin(4·{w}·t) + {c}, x = {b}·{w}·t + {d}-1.5"
+            return f"x = {b}·0.015t + {c}-1.5, y = {a}/10·sin(4·{w}·t) + {d}（池内终点停车）"
         elif traj_type == 'COS':
-            return f"y = {a}/10·cos(4·{w}·t) + {c}, x = {b}·{w}·t + {d}-1.5"
+            return f"x = {b}·0.015t + {c}-1.5, y = {a}/10·cos(4·{w}·t) + {d}（池内终点停车）"
         elif traj_type == '自定义':
             return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t) + {d}"
         else:
             return f"x = sin({w}t) + {c}, y = cos({w}t) + {d}"
     
     def update_trajectory_params(self):
+        if not self.trajectory_plot.avoidance_enabled:
+            return self._original_update_trajectory_params()
         """更新轨迹参数并传递给TrajectoryPlotWidget"""
         if hasattr(self, 'trajectory_plot'):
             traj_type = self.ui.cb_Trajectory_type.currentText() if hasattr(self.ui, 'cb_Trajectory_type') else '圆形'
@@ -1487,14 +1901,14 @@ class MainWindow(QMainWindow):
                     
                     # 添加到USV配置
                     usv_id = f'USV{i}'
-                    usvs_config[usv_id] = (x_bias, y_bias, interval)
+                    usvs_config[usv_id] = (0.,0.,0.) if self.trajectory_plot.single_vessel_mode else (x_bias,y_bias,interval)
             
             # 设置USV配置
-            if usvs_config:
-                self.trajectory_plot.set_usvs(usvs_config)
+            # [启动/平滑 2026-10-27] 全部取消勾选也必须清空旧船队。
+            self.trajectory_plot.set_usvs(usvs_config)
             
             # 传递切换控制参数
-            exchange_enabled = hasattr(self.ui, 'cb_exchange_control') and self.ui.cb_exchange_control.isChecked()
+            exchange_enabled = (not self.trajectory_plot.single_vessel_mode and hasattr(self.ui, 'cb_exchange_control') and self.ui.cb_exchange_control.isChecked())
             exchange_time = self.ui.sb_exchange_time.value() if hasattr(self.ui, 'sb_exchange_time') else 0
             exchange_duration = self.ui.sb_trainsition_time.value() if hasattr(self.ui, 'sb_trainsition_time') else 0
             exchange_biases = {}
@@ -1522,12 +1936,6 @@ class MainWindow(QMainWindow):
                         exchange_biases_from[usv_id] = (x_bias, y_bias)
             self.trajectory_plot.set_exchange_control_params(exchange_enabled, exchange_time, exchange_biases, exchange_duration, exchange_biases_from)
             
-            if traj_type in self.trajectory_plot.CLOVER_TYPES:
-                self.trajectory_plot._compute_t_step()
-                self.trajectory_plot.draw_static_trajectory()
-                if not self.trajectory_plot.is_drawing:
-                    self.trajectory_plot.reset_trajectory()
-
             # 更新参数方程显示
             if hasattr(self.ui, 'ql_Equation'):
                 equation_text = self.generate_equation(traj_type, x_coeff, y_coeff, x_offset, y_offset, omega)
@@ -1552,7 +1960,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "错误", "停止UDP服务器失败")
             
     def send_control_command(self, pwm1, pwm2):
+        if not self.trajectory_plot.avoidance_enabled:
+            return self._original_send_control_command(pwm1, pwm2)
         """发送控制命令"""
+        if getattr(self,'_live_pulse_active',False):
+            self.stop_live_pulse('收到其他控制请求，点动已取消');return
         # 获取当前选中的无人船
         usv_id = self.get_selected_usv()
         if usv_id:
@@ -1588,7 +2000,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "请先选择要相机的无人船")
             
     def send_emergency_stop_command(self):
+        if not self.trajectory_plot.avoidance_enabled:
+            return self._original_send_emergency_stop_command()
         """发送紧急停止命令"""
+        self.stop_live_pulse('紧急停止')
+        if hasattr(self,'trajectory_plot'):self.trajectory_plot.stop_drawing()
+        self.command_manager.disarm_live()
         self.command_manager.send_command_to_all("1500,1500")
         
             
@@ -1621,6 +2038,67 @@ class MainWindow(QMainWindow):
             else:
                 # 断开状态：恢复默认样式
                 widget.setStyleSheet("")
+
+    def refresh_passive_pose_display(self):
+        if not self.trajectory_plot.avoidance_enabled:
+            return
+        """Show measured pose while idle, without commands, fake PWM or experiment rows."""
+        if self.trajectory_plot.is_drawing or getattr(self, 'excitation_running', False):return
+        self.refresh_mocap_obstacle()
+        mapping = self.motion_capture.get_usv_body_mapping()
+        for usv_id, body in mapping.items():
+            number = usv_id.replace('USV', '')
+            fields = ('X', 'Y', 'u', 'v', 'Heading', 'Speed')
+            try:
+                sample = self.motion_capture.get_live_sample(usv_id, LIVE_POSE_MAX_AGE_S)
+                u, v, r, x, y, heading = sample['state']
+                values = (x, y, u, v, heading, float(np.hypot(u, v)))
+                gap = float(hull_wall_clearance([x, y]))
+                tooltip = (f'{usv_id} / body{body}；本机缓存龄期{sample["age_s"]:.3f}s；'
+                           f'艏向{np.degrees(heading):.1f}°；r={r:.3f}rad/s；船体池壁净空{gap:.3f}m')
+                status = (usv_id, True, gap >= NUMERICAL_CLEARANCE)
+                message = (f'{usv_id}停桨定位监视：body{body}，'
+                           + ('船位在池内' if status[2] else '当前船位不在池内安全范围；请勿启动'))
+                if not self.trajectory_plot.avoidance_enabled:
+                    tooltip = f'{usv_id} / body{body}；定位龄期{sample["age_s"]:.3f}s；避障未启用'
+                    status = (usv_id, True, None)
+                    message = f'{usv_id}定位正常；普通循迹模式（避障未启用）'
+            except (ValueError, KeyError):
+                values = None
+                tooltip = f'{usv_id} / body{body}：尚无有效动捕数据或数据已过期'
+                status = (usv_id, False, False)
+                message = tooltip
+            for i, field in enumerate(fields):
+                label = getattr(self.ui, f'ql_{field}_Data_{number}', None)
+                if label is not None:
+                    label.setText(f'{values[i]:.2f}' if values is not None else 'NaN')
+                    label.setToolTip(tooltip)
+            indicator = getattr(self.ui, f'cb_body{number}', None)
+            if indicator is not None:indicator.setChecked(values is not None)
+            selected = getattr(self.ui, f'cb_USV_{number}', None)
+            if (selected is not None and selected.isChecked() and status != self._passive_pose_status
+                    and getattr(self, '_experiment_error_box', None) is None):
+                self.statusBar().showMessage(message)
+                self._passive_pose_status = status
+
+    def refresh_mocap_obstacle(self, strict=False):
+        """Idle-only binding: refresh layout without any propulsion command."""
+        if not hasattr(self,'trajectory_plot') or self.trajectory_plot.is_drawing:return
+        plot=self.trajectory_plot
+        if not self.mocap_obstacle_checkbox.isChecked():
+            if 'obs1' in plot.obstacles and hasattr(plot.obstacles['obs1'],'mocap_source'):
+                plot.remove_obstacle('obs1')
+            return
+        if not self.ui.rb_Real_ship.isChecked():return
+        try:
+            sample=self.motion_capture.get_obstacle_sample('obs1',LIVE_POSE_MAX_AGE_S)
+            plot.set_mocap_obstacle('obs1',sample)
+            self.mocap_obstacle_checkbox.setText(f'动捕障碍 obs1（Body_5）X={sample["position"][0]:.3f} Y={sample["position"][1]:.3f}')
+            self.ui.cb_obs0.setChecked(True)
+        except ValueError as error:
+            self.mocap_obstacle_checkbox.setText('动捕障碍 obs1（Body_5，定位不可用）')
+            self.ui.cb_obs0.setChecked(False)
+            if strict:raise
                 
     def update_usv_state(self, usv_id, state):
         """更新无人船状态显示"""
@@ -1747,6 +2225,42 @@ class MainWindow(QMainWindow):
                     font.setPointSize(font_size)
                     child.setFont(font)
 
+
+    def _on_terminal_control_failed(self, reason):
+        self.ui.USVsConnectState.appendPlainText('NMPC停止：'+reason)
+        if not self.ui.rb_Simulated_ship.isChecked():
+            self.send_emergency_stop_command()
+
+    def _clover_generate_equation(self, traj_type, x_coeff, y_coeff, x_offset, y_offset, omega):
+        """根据轨迹类型和参数生成方程文本"""
+        a = round(x_coeff, 2)
+        b = round(y_coeff, 2)
+        c = round(x_offset, 2)
+        d = round(y_offset, 2)
+        w = round(omega, 3)# 保留3位小数
+
+        if traj_type in self.trajectory_plot.CLOVER_TYPES:
+            ax, by, cx, cy, scale = self.trajectory_plot.clover_geometry()
+            theta = f'{omega:g}t/2' if traj_type == '三叶草' else f'{omega:g}t'
+            petals = 3 if traj_type == '三叶草' else 2
+            return (f'θ={theta}; x={cx:.3f}+{ax:.3f}·cos({petals}θ)·cos(θ), '
+                    f'y={cy:.3f}+{by:.3f}·cos({petals}θ)·sin(θ) [边界适配×{scale:.3f}]')
+        elif traj_type == '圆形':
+            return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t) + {d}"
+        elif traj_type == '椭圆':
+            return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t)/2 + {d}"
+        elif traj_type == '8字形':
+            return f"x = {a}·sin({w}t) + {c}, y = {b}·sin({w}t)·cos({w}t) + {d}"
+        elif traj_type == '螺旋线':
+            return f"x = {a}·0.1t·cos({w}t) + {c}, y = {b}·0.1t·sin({w}t) + {d}"
+        elif traj_type == 'SIN':
+            return f"y = {a}/10·sin(4·{w}·t) + {c}, x = {b}·{w}·t + {d}-1.5"
+        elif traj_type == 'COS':
+            return f"y = {a}/10·cos(4·{w}·t) + {c}, x = {b}·{w}·t + {d}-1.5"
+        elif traj_type == '自定义':
+            return f"x = {a}·sin({w}t) + {c}, y = {b}·cos({w}t) + {d}"
+        else:
+            return f"x = sin({w}t) + {c}, y = cos({w}t) + {d}"
 
 if __name__ == "__main__":
     # 高DPI适配：缩放取整策略改为PassThrough（严格按系统缩放比例、不取整），

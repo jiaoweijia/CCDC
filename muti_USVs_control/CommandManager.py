@@ -2,6 +2,8 @@
 # 用于生成和发送控制命令 命令封装层：把"发PWM/OTA/重启/相机"翻译成文本，按船ID查IP后发
 from PySide6.QtCore import QObject, Signal
 from USVManager import USVManager
+import threading,time,math
+from PoolSafety import LIVE_COMMAND_TIMEOUT_S,PWM_NEUTRAL,PWM_MIN,PWM_MAX
 class CommandManager(QObject):
     """控制命令模块类，负责生成和发送控制命令给无人船"""
     
@@ -18,8 +20,69 @@ class CommandManager(QObject):
         super().__init__()
         self.udp_comm = udp_comm
         self.usv_manager = usv_manager
+        self._live_lock=threading.RLock()
+        self._live_stop=threading.Event()
+        self._live_ids=()
+        self.live_fault=None
+        self._live_deadline=0.
+        self.avoidance_enabled=False
+
+    def set_avoidance_enabled(self, enabled):
+        if self.avoidance_enabled and not enabled:
+            self.disarm_live()
+        self.avoidance_enabled=bool(enabled)
     
+    def arm_live(self, ids):
+        if not self.avoidance_enabled:
+            return
+        self.disarm_live()
+        with self._live_lock:
+            self._live_ids=tuple(ids);self.live_fault=None
+            self._live_deadline=time.monotonic()+LIVE_COMMAND_TIMEOUT_S
+            self._live_stop=threading.Event()
+            self._live_thread=threading.Thread(target=self._watch_live,args=(self._live_stop,),daemon=True)
+            self._live_thread.start()
+
+    def _watch_live(self, stop):
+        while not stop.wait(.05):
+            with self._live_lock:
+                if not self.avoidance_enabled:return
+                if stop is not self._live_stop:return
+                if time.monotonic()>self._live_deadline:self.live_fault='控制周期超时，已请求停桨'
+                if self.live_fault:
+                    for key in self._live_ids:
+                        try:self._send_pwm(key,PWM_NEUTRAL,PWM_NEUTRAL)
+                        except Exception:pass
+
+    def disarm_live(self):
+        with self._live_lock:
+            self._live_stop.set()
+            if not self.avoidance_enabled:
+                self._live_ids=()
+                self.live_fault=None
+                return
+            for key in self._live_ids:
+                try:self._send_pwm(key,PWM_NEUTRAL,PWM_NEUTRAL)
+                except Exception:pass
+            self._live_ids=()
+
     def send_control_command(self, usv_id, pwm1, pwm2):
+        if not self.avoidance_enabled:
+            return self._send_pwm(usv_id, pwm1, pwm2)
+        with self._live_lock:
+            live=usv_id in self._live_ids
+            if live and self.live_fault:return False
+            if not all(math.isfinite(x) and PWM_MIN<=x<=PWM_MAX for x in (pwm1,pwm2)):
+                if live:self.live_fault='PWM越界，已请求停桨'
+                self._send_pwm(usv_id,PWM_NEUTRAL,PWM_NEUTRAL)
+                return False
+            success=self._send_pwm(usv_id,int(round(pwm1)),int(round(pwm2)))
+            if live:
+                if success:self._live_deadline=time.monotonic()+LIVE_COMMAND_TIMEOUT_S
+                else:self.live_fault='控制命令发送失败'
+            return success
+
+    def _send_pwm(self, usv_id, pwm1, pwm2):
         """发送控制命令给无人船
         
         Args:

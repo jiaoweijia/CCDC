@@ -2,11 +2,20 @@ import numpy as np
 import casadi as ca
 import math
 import re
-from ObstacleAvoidance import ObstacleAvoidance
+from NavigationSafety import reset_navigation_state, checked_control
+from Avoidance import ObstacleAvoidance
 from SoftTerminalMPC import SoftTerminalEngine, DEFAULTS, validate_settings
 def _wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
+
+def evaluate_arx(coefficients, velocity, previous_derivatives, thrust):
+    """[循迹调试 2026-10-27] 同一数值ARX递推用于执行及预测初值。"""
+    u, v, r = velocity
+    port, starboard = thrust
+    shared = [u, v, r, port, starboard, 1., *previous_derivatives]
+    return np.array([np.dot(row, [coupling, *shared])
+                     for row, coupling in zip(coefficients, (v*r, u*r, u*v))])
 
 class LOSGuidance:
 
@@ -948,6 +957,17 @@ class USVDynamics:
         # self.Yvq = 20.0
         # self.Nrq = 2.0
     
+    @property
+    def previous_arx_derivatives(self):
+        return self.state[6:].copy()
+
+    @previous_arx_derivatives.setter
+    def previous_arx_derivatives(self, value):
+        memory = np.asarray(value, dtype=float)
+        if memory.shape != (3,) or not np.isfinite(memory).all():
+            raise ValueError('Invalid ARX memory')
+        self.state[6:] = memory
+
     def configure_arx(self, controller):
         """与当前 NMPC 使用同一份已解析系数及采样周期。"""
         self._arx_coefficients = tuple(tuple(row) for row in
@@ -979,149 +999,13 @@ class USVDynamics:
         self.state = next_state
 
     def update_state_physics(self, Tp, Ts):
-        """
-        使用动力学和运动学方程更新USV状态
-
-        参数:
-            Tp: 左推力器推力 (N)
-            Ts: 右推力器推力 (N)
-        """
-        self.state[6:] = 0.
-        # 获取当前状态
-        u = self.state[0]
-        v = self.state[1]
-        r = self.state[2]
-        x = self.state[3]
-        y = self.state[4]
-        psi = self.state[5]
-        #控制量合二为一
-        T_sum = Tp + Ts
-        T_diff = Tp - Ts
-        # # Fossen 3自由度模型:  M·ν̇ + C(ν)·ν + D(ν)·ν = τ，ν = [u, v, r]
-        # # 控制输入合成：双桨差动 → 纵荡合力 X 与艏摇力矩 N（横荡无直接推力）
-        # X = Tp + Ts
-        # N = (Tp - Ts) * self.thruster_separation / 2.0
-        #简化增益
-        k_thrust = 0.5 #T_sum  u
-        k_yaw = 1.0 #T_diff  r
-        tau_u = 0.5 #surge一阶常数
-        tau_r = 0.3 #yaw一阶常数
-        
-        #这里需要Fossen模型
-        du_dt = (-u + k_thrust * T_sum) / tau_u
-        dv_dt = 0
-        dr_dt = (-r + k_yaw * T_diff) / tau_r
-
-        # # 科氏-向心力项（x_g=0 的水面船标准形式）
-        # cor_u = -self.m22 * v * r
-        # cor_v = self.m11 * u * r
-        # cor_r = (self.m22 - self.m11) * u * v
-
-        # # 阻尼项（线性 + 二次）
-        # damp_u = self.Xu * u + self.Xuq * u * abs(u)
-        # damp_v = self.Yv * v + self.Yvq * v * abs(v)
-        # damp_r = self.Nr * r + self.Nrq * r * abs(r)
-
-        # # M 为对角阵，直接解出加速度
-        # du_dt = (X - cor_u - damp_u) / self.m11
-        # dv_dt = (0.0 - cor_v - damp_v) / self.m22
-        # dr_dt = (N - cor_r - damp_r) / self.m66
-        # 欧拉积分：更新速度
-        u += du_dt * self.T
-        v += dv_dt * self.T
-        r += dr_dt * self.T
-
-        # x位置导数 (dx/dt)
-        dx_dt = u * np.cos(psi) - v * np.sin(psi)
-
-        # y位置导数 (dy/dt)
-        dy_dt = u * np.sin(psi) + v * np.cos(psi)
-
-        # 偏航角导数 (dpsi/dt)
-        dpsi_dt = r
-
-        # 更新状态
-        self.state[0] += self.T * du_dt
-        self.state[1] += self.T * dv_dt
-        self.state[2] += self.T * dr_dt
-        self.state[3] += self.T * dx_dt
-        self.state[4] += self.T * dy_dt
-        self.state[5] += self.T * dpsi_dt
-
-        # 数值限制和检查，防止溢出和NaN值
-        # 限制速度范围
-        self.state[0] = np.clip(self.state[0], -10.0, 10.0)  # 前向速度限制在±10 m/s
-        self.state[1] = np.clip(self.state[1], -5.0, 5.0)  # 横向速度限制在±5 m/s
-        self.state[2] = np.clip(self.state[2], -np.pi, np.pi)  # 偏航角速度限制在±π rad/s
-
-        # 限制位置范围（防止数值溢出）
-        self.state[3] = np.clip(self.state[3], -1000.0, 1000.0)  # x位置限制
-        self.state[4] = np.clip(self.state[4], -1000.0, 1000.0)  # y位置限制
-
-        # 确保偏航角在[-pi, pi]范围内
-        self.state[5] = np.arctan2(np.sin(self.state[5]), np.cos(self.state[5]))
-
-        # 检查NaN值，如果出现NaN则重置状态
-        if np.any(np.isnan(self.state)):
-            print("警告：检测到NaN值，重置USV状态")
-            self.reset_state()
+        """兼容旧入口：左右推力统一由当前 NMPC 九维 ARX 模型推进。"""
+        self.update_state(Tp, Ts)
 
     def update_state_stupid(self, goal_u, goal_psi):
-        """
-        使用动力学和运动学方程更新USV状态
-
-        参数:
-            Tp: 左推力器推力 (N)
-            Ts: 右推力器推力 (N)
-        """
-        self.state[6:] = 0.
-        # 获取当前状态
-        u = self.state[0]
-        v = self.state[1]
-        r = self.state[2]
-        x = self.state[3]
-        y = self.state[4]
-        psi = self.state[5]
-
-        # 这里采用无人船傻蛋模型，去他**的du/dv/dr
-        u += goal_u / 150 * self.T
-        v = 0
-        r += goal_psi / 300 * self.T
-
-        # x位置导数 (dx/dt)
-        dx_dt = u * np.cos(psi) - v * np.sin(psi)
-
-        # y位置导数 (dy/dt)
-        dy_dt = u * np.sin(psi) + v * np.cos(psi)
-
-        # 偏航角导数 (dpsi/dt)
-        dpsi_dt = r
-
-        # 更新状态
-        self.state[0] = u
-        self.state[1] = v
-        self.state[2] = r
-        self.state[3] += self.T * dx_dt
-        self.state[4] += self.T * dy_dt
-        self.state[5] += self.T * dpsi_dt
-
-        # 数值限制和检查，防止溢出和NaN值
-        # 限制速度范围
-        self.state[0] = np.clip(self.state[0], -10.0, 10.0)  # 前向速度限制在±10 m/s
-        self.state[1] = np.clip(self.state[1], -5.0, 5.0)  # 横向速度限制在±5 m/s
-        self.state[2] = np.clip(self.state[2], -np.pi, np.pi)  # 偏航角速度限制在±π rad/s
-
-        # 限制位置范围（防止数值溢出）
-        self.state[3] = np.clip(self.state[3], -1000.0, 1000.0)  # x位置限制
-        self.state[4] = np.clip(self.state[4], -1000.0, 1000.0)  # y位置限制
-
-        # 确保偏航角在[-pi, pi]范围内
-        self.state[5] = np.arctan2(np.sin(self.state[5]), np.cos(self.state[5]))
-
-        # 检查NaN值，如果出现NaN则重置状态
-        if np.any(np.isnan(self.state)):
-            print("警告：检测到NaN值，重置USV状态")
-            self.reset_state()
+        """兼容旧 PID 入口：将合力、差动力分配为双桨输入，再推进九维模型。"""
+        self.update_state(0.5 * (goal_u - goal_psi),
+                          0.5 * (goal_u + goal_psi))
 
     def set_state(self, state):
         """实测六维状态不继承仿真记忆；九维输入显式指定记忆初值。"""
@@ -1245,6 +1129,7 @@ class USVControlSystem:
             min_speed_ratio=0.1
         )
         self.obstacles = []  # 当前帧的障碍物列表
+        reset_navigation_state(self)
 
     def reset(self, initial_state=None):
         """
@@ -1267,6 +1152,7 @@ class USVControlSystem:
         self.obstacle_avoidance.smoothed_offset_mag = 0.0
         self.obstacle_avoidance._prev_smoothed_heading_diff = 0.0
         self.obstacle_avoidance.path_detour_sides = {}
+        reset_navigation_state(self)
 
     def clone_for_simulation(self, initial_state=None):
         """Create an independent controller with the same tuning for comparison runs."""
@@ -1313,6 +1199,7 @@ class USVControlSystem:
         clone.dynamics.configure_arx(target_mpc)
 
         clone.backstepping.__dict__.update(self.backstepping.__dict__)
+        clone.adrc.__dict__.update(self.adrc.__dict__)
         for attribute in (
             'influence_distance', 'safety_margin', 'repulsive_gain',
             'max_avoidance_angle', 'min_speed_ratio', 'smoothing_factor',
@@ -1371,7 +1258,12 @@ class USVControlSystem:
         if 'min_speed_ratio' in params:
             oa.min_speed_ratio = params['min_speed_ratio']
     #一帧完整控制循环
-    def control(self, usv_id, reference_point=None, next_reference_point=None, usv_state=None, obstacles=None, reference_preview=None, reference_curvature=None):
+    def control(self, usv_id, reference_point=None, next_reference_point=None,
+                usv_state=None, obstacles=None, reference_preview=None, reference_curvature=None):
+        return checked_control(self, usv_id, reference_point, next_reference_point,
+                               usv_state, obstacles, reference_preview, reference_curvature)
+
+    def _control_nominal(self, usv_id, reference_point=None, next_reference_point=None, usv_state=None, obstacles=None, reference_preview=None, reference_curvature=None):
         """
         执行控制循环
 
@@ -1412,7 +1304,7 @@ class USVControlSystem:
         # ===== 避障修正：在制导之后、控制率之前修正期望航向、速度和目标点 =====
         if obstacles is None:
             obstacles = self.obstacles
-        if obstacles:
+        if obstacles and not getattr(self, "_planned_reference_active", False):
             self.desired_heading, self.desired_speed, reference_point = self.obstacle_avoidance.compute_avoidance(
                 current_position, current_heading,
                 self.desired_heading, self.desired_speed,
@@ -1443,7 +1335,7 @@ class USVControlSystem:
             prediction_state = (np.r_[current_state, self.dynamics.get_augmented_state()[6:]]
                                 if self.simulation_enabled else current_state)
             self.Tp, self.Ts = self.mpc.update(prediction_state, desired_state, self.dynamics.T,
-                                                reference_preview=reference_preview if not obstacles else None)
+                                                reference_preview=reference_preview if (not obstacles or self._planned_reference_active) else None)
         elif self.current_control == 'Backstepping':
             # 构建期望状态
             desired_state = [self.desired_speed, 0, 0, 
@@ -1466,12 +1358,9 @@ class USVControlSystem:
             # 默认使用PID控制
             self.Tp, self.Ts = 0, 0
 
-        if self.simulation_enabled and self.current_control != 'PID':
-            # 更新USV状态
+        if self.simulation_enabled:
+            # 所有控制率的虚拟船共用当前 NMPC 的九维 ARX 模型和双桨输入。
             self.dynamics.update_state(self.Tp, self.Ts)
-        elif self.simulation_enabled and self.current_control == 'PID':
-            # 如果是PID的话直接用安泉的傻蛋模型
-            self.dynamics.update_state_stupid(speed_output, heading_output)
         else:
             # 不更新状态，直接返回当前位置
             pass

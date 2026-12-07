@@ -1,0 +1,9 @@
+numpy
+scipy
+pandas
+casadi
+PySide6
+matplotlib
+openpyxl
+pygame
+pyqtgraph

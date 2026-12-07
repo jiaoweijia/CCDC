@@ -2,9 +2,10 @@
 # 用于注册、注销、查询无人船状态每船一个独立控制系统
 from PySide6.QtCore import QObject, Signal
 from USVController import USVControlSystem
+from OriginalBehavior import OriginalManagerMixin
 from typing import Dict, Optional, Tuple, Any #`typing` 模块提供 类型注解工具 ，只用于标注参数/返回值类型
 
-class USVManager(QObject):
+class USVManager(OriginalManagerMixin, QObject):
     """无人船管理模块类，负责管理无人船的连接和状态"""
     
     # 定义信号，用于通知其他模块无人船状态变化
@@ -16,13 +17,24 @@ class USVManager(QObject):
         super().__init__()  #QObject 父类初始化（用信号的前提）
         self.usvs: Dict[str, Dict[str, Any]] = {}  # 存储无人船信息，格式：{id: {'ip': ip, 'port': port}}
         self.control_systems: Dict[str, USVControlSystem] = {}  # 存储无人船控制系统实例，格式：{id: USVControlSystem实例}
+        # [启动/平滑 2026-10-27] 接收连接可以早于点击开始，默认律必须已存在。
+        self.guidance_law, self.control_law = 'PP', 'NMPC'
+        self.last_registration_error = ''
+        self.avoidance_enabled = False
    #设置 新注册船 的默认制导律
     def set_law(self, guidance_law='PP', control_law='NMPC'):#设置导航律（PP纯跟踪）和控制律（怎么算PWM）
+        if not self.avoidance_enabled:
+            return self._original_set_law(guidance_law, control_law)
         """设置无人船的导航律和控制律"""
         self.guidance_law = guidance_law
         self.control_law = control_law
+        for control in self.control_systems.values():
+            control.set_guidance_law(guidance_law)
+            control.set_control_law(control_law)
     #登记船的 IP/端口（无效端口回退 7021）；若该船还没有控制系统，就新建一个   
     def register_usv(self, usv_id, ip, port=7021):
+        if not self.avoidance_enabled:
+            return self._original_register_usv(usv_id, ip, port)
         """注册无人船"""
         # 参数验证和端口处理
         if not all([usv_id, ip]):
@@ -34,17 +46,20 @@ class USVManager(QObject):
         
         try:
             # 更新或添加无人船信息
-            self.usvs[usv_id] = {'ip': ip, 'port': int(port)}
+            info = {'ip': ip, 'port': int(port)}
             
             # 创建或更新控制系统实例
             if usv_id not in self.control_systems:
                 self.control_systems[usv_id] = USVControlSystem(usv_id, self.guidance_law, self.control_law)
+            self.usvs[usv_id] = info
+            self.last_registration_error = ''
             
             # 发射信号
-            self.usv_connected.emit(usv_id, ip, port)
+            self.usv_connected.emit(usv_id, ip, info['port'])
             return True
             
-        except Exception:
+        except Exception as error:
+            self.last_registration_error = str(error)
             return False
     #删除船
     def unregister_usv(self, usv_id):

@@ -7,6 +7,7 @@ from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QComboBox, QCheckBox,
                                QDoubleSpinBox, QSpinBox)
 from SoftTerminalMPC import preview_from_points
+from NavigationSafety import terminal_preview
 
 TURN_LOOKAHEAD_S = .5
 TURN_EXIT_RATIO = .70
@@ -217,15 +218,23 @@ class SoftTerminalPanelMixin:
 
     def _control_with_terminal(self, usv_id, *args, **kwargs):
         system = self.usv_manager.get_control_system(usv_id)
+        if system is not None:
+            system.navigation_checks_enabled = getattr(self, 'avoidance_enabled', False)
+            if not system.navigation_checks_enabled:
+                system.live_tracking = False
+                system.tracking_reference_preview = None
+                system.traffic_contacts = []
+                kwargs['obstacles'] = []
         selected_mode = self.terminal_mode_selector.currentData()
         effective_mode = selected_mode
         turn = None
         if (system is not None and system.current_control == 'NMPC'
                 and self.tracking_mode == 'TTracking'
-                and not kwargs.get('obstacles')
                 and selected_mode != 'legacy'):
             try:
-                kwargs['reference_preview'] = self._ellipse_preview(usv_id, system)
+                planned = getattr(system, 'tracking_reference_preview', None)
+                kwargs['reference_preview'] = (terminal_preview(planned) if planned is not None
+                                               else self._ellipse_preview(usv_id, system))
             except ValueError:
                 # Static/degenerate geometry is explicitly displayed as frozen guidance.
                 kwargs['reference_preview'] = None

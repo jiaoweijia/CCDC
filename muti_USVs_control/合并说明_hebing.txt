@@ -1,0 +1,52 @@
+hebing 合并说明
+
+当前基线：sanye1，提交 742d807ff748070e9a31432a0ef28a3ebaec7e49。
+已恢复该版本默认配置和控制/制导实现；huanmoxing 将所有控制律的虚拟船统一为当前 NMPC 九维 ARX 模型，PID 不再使用原简化模型。
+可选新增功能保留在工作区，由“启用避障”总开关控制。
+
+避障与控制分离：默认不勾选“启用避障”。未启用时走普通循迹路径，显示的障碍物
+不参与控制，不做池界、障碍物或船间净空检查，也不限制只能选择 NMPC。
+勾选后才启用避障参考规划及净空检查；避障开关不改变所选控制律和制导律。
+取消勾选会清除上一轮的规划参考和动态避障状态，保留控制器参数。
+总开关同时控制压缩包新增的定位时效检查、PWM校验及转换、指令超时看门狗、
+被动定位监视、单船限制和实验检查。关闭后这些新增机制均不运行，动捕解算、
+轨迹参数、PWM发送和多船配置使用合并前的原代码路径；原有紧急停止功能保留。
+OriginalBehavior.py 和 PlainTracking.py 保存合并前的相关运行实现，供关闭模式调用。
+
+入口：MainWindow.py。先在独立 Python 环境中安装 requirements.txt，再运行 check_package.py。
+check_package.py 只检查导入及 ARX 接口，不启动界面、不连接动捕、不发送控制指令。
+推荐 64 位 Python 3.12；开发测试环境额外安装 requirements-dev.txt。
+
+保留当前项目：
+- LOS、PP、PID、ADRC、NMPC、反步法的算法实现和原有参数。
+- 自适应终端权重、软下降、曲率监督切换及终端诊断数据导出。
+- 九维 ARX 仿真状态和当前模型辨识代码、模型系数。
+- 三叶草、四叶草轨迹及原 form.ui、config.ini 中的用户配置。
+
+合入 20261202 压缩包：
+- APF、DWA、LCCO 参考规划器，静态/动态障碍物、标准会遇界面和实验日志。
+- 动捕障碍物采样、定位数据时效检查、命令超时请求停桨、PWM范围检查。
+- 船体池壁/船间净空检查、推进器换向处理和短时点动测试入口。
+- Qt 界面的算法选择、单船模式、动态障碍、动捕障碍及标准场景控件。
+- 五条船各自的 ADRC 参数页，沿用当前 ADRC 默认值，支持配置保存和仿真克隆。
+
+接口适配：
+NavigationSafety.py 在现有控制器外适配避障参考和检查执行条件。它不复制包内对
+NMPC 航向/角速度权重的额外调节，也不注入包内的艏摇扰动补偿项，保留现有控制律。
+实船输入范围与现有控制器原输入约束取交集；不会因为规划器允许倒车就自动开启
+原控制器禁止的倒车。无法满足输入或物理净空检查时停止实验并请求停桨。
+这意味着包内原先依赖倒车或专用航向调权的实船动作，需要按保留的控制器重新验收。
+
+动态会遇预设：
+原压缩包遗漏 tests/fixtures/colregs_*.json。本次补充的是确定性的本地演示预设，
+不是原作者缺失的已验收实验场景；不能把这些预设当作原始实验复现数据。
+动态避障实船入口仍保持压缩包中的限制，仅开放仿真。
+
+离线验证：
+python -m pytest ../tests/test_arx_simulation.py ../tests/test_adapt2.py ../tests/test_clover.py ../tests/test_hebing_integration.py -q
+python -m pytest ../tests/test_sanye1_mode.py -q
+python check_package.py
+python tests/check_colregs_rule_logic.py
+
+回退前完整源代码备份：项目根目录 outputs/sanye1_restore_20261204/before_restore.zip。
+本次检查不代表实船性能或新硬件验收通过。

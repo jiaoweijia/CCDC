@@ -7,10 +7,11 @@ import threading
 import math
 from ctypes import *
 from PySide6.QtCore import QObject, Signal
+from OriginalBehavior import OriginalMotionMixin
 from pathlib import Path
 
 
-class MotionCapture(QObject):
+class MotionCapture(OriginalMotionMixin, QObject):
     """动捕数据管理类"""
     
     # 定义信号
@@ -22,6 +23,7 @@ class MotionCapture(QObject):
         self.host = None
         self.frame_count = 0
         self.is_running = False
+        self.avoidance_enabled = False
         self.capture_thread = None
         
         # 动捕服务器配置
@@ -37,6 +39,9 @@ class MotionCapture(QObject):
             "USV4": 3,
             "USV5": 4
         }
+        # Operator-defined bottle rigid body; independent of vessel velocity.
+        self.obstacle_body_mapping = {'obs1': 5}
+        self.obstacle_pose_data = {}
         
         # 最新位置姿态数据缓存
         self.latest_pose_data = {}
@@ -45,6 +50,8 @@ class MotionCapture(QObject):
         # 速度解算相关缓存
         self.prev_pose_data = {}  # 存储前一时刻的姿态数据用于速度计算
         self.velocity_data = {}  # 存储计算的速度分量
+        self._pose_lock = threading.RLock()
+        self._pose_ready = threading.Condition(self._pose_lock)
     
     def load_dll(self):
         """加载动捕DLL"""
@@ -113,6 +120,13 @@ class MotionCapture(QObject):
             return False, 0, 0, 0, 0
     
     def capture_loop(self):
+        while self.is_running:
+            if self.avoidance_enabled:
+                self._capture_avoidance_loop()
+            else:
+                self._original_capture_loop()
+
+    def _capture_avoidance_loop(self):
         """动捕数据采集循环"""
         connection_states = {}  # 跟踪连接状态变化
         
@@ -120,7 +134,7 @@ class MotionCapture(QObject):
         for usv_id in self.usv_body_mapping.keys():
             connection_states[usv_id] = False
         
-        while self.is_running:
+        while self.is_running and self.avoidance_enabled:
             try:
                 # 控制采集频率
                 time.sleep(0.05)  # 10Hz采样率
@@ -133,39 +147,7 @@ class MotionCapture(QObject):
                         is_detected, x, y, z, heading = self.get_body_pose(body_id, self.frame_count)
                         
                         if is_detected:
-                            # 更新最后更新时间
-                            self.last_update_time[usv_id] = current_time
-                            
-                            # 缓存当前时刻数据
-                            current_pose_data = {
-                                'x': x, 'y': y, 'z': z, 'heading': heading,
-                                'timestamp': current_time
-                            }
-                            
-                            # 计算速度分量
-                            u, v, V, yaw_rate = 0.0, 0.0, 0.0, 0.0  # 首帧无速度
-                            
-                            # 如果有前一时刻数据，计算速度
-                            if usv_id in self.prev_pose_data:
-                                prev_pose_data = self.prev_pose_data[usv_id]
-                                dt = current_time - prev_pose_data['timestamp']
-                                
-                                # 计算三方向速度分量
-                                u, v, V = self.calculate_velocity(usv_id, current_pose_data, prev_pose_data, dt)
-                                
-                                if 0.001 <= dt <= 0.5:
-                                    delta_heading = math.atan2(
-                                        math.sin(heading-prev_pose_data['heading']),
-                                        math.cos(heading-prev_pose_data['heading']))
-                                    yaw_rate = delta_heading / dt
-
-                            self.velocity_data[usv_id] = {'u': u, 'v': v, 'V': V, 'r': yaw_rate}
-                            
-                            # 缓存数据
-                            self.latest_pose_data[usv_id] = current_pose_data
-                                                        
-                            # 保存当前数据为下次计算使用
-                            self.prev_pose_data[usv_id] = current_pose_data
+                            self.store_pose(usv_id, dict(x=x,y=y,z=z,heading=heading,timestamp=time.time()))
                             
                             # 只有在连接状态变化时才发射状态信号和打印
                             if not connection_states[usv_id]:
@@ -176,6 +158,8 @@ class MotionCapture(QObject):
                     except Exception as e:
                         pass  # 静默处理错误
                 
+                self.capture_obstacles(self.frame_count)
+
                 # 检查数据超时（超过2秒没更新数据）
                 for usv_id in self.usv_body_mapping.keys():
                     last_update = self.last_update_time.get(usv_id, 0)
@@ -193,6 +177,31 @@ class MotionCapture(QObject):
             except Exception as e:
                 print(f"动捕采集循环错误: {e}")
                 time.sleep(1)  # 出错时等待1秒再继续
+
+    def capture_obstacles(self, frame_count):
+        if not self.avoidance_enabled:
+            return
+        """Same SDK coordinates as vessels, but never create a controllable USV."""
+        for obs_id, body_id in self.obstacle_body_mapping.items():
+            seen,x,y,z,_ = self.get_body_pose(body_id,frame_count)
+            seen=bool(seen and all(math.isfinite(v) for v in (x,y,z)))
+            sample=dict(detected=seen,body_id=body_id,timestamp=time.time(),
+                        position=[x,y,z] if seen else None)
+            with self._pose_lock:
+                previous=self.obstacle_pose_data.get(obs_id,{})
+                self.obstacle_pose_data[obs_id]=sample
+            if seen!=previous.get('detected',False):
+                self.connection_status_changed.emit(obs_id,seen)
+
+    def get_obstacle_sample(self, obs_id, max_age=.30):
+        with self._pose_lock:
+            sample=dict(self.obstacle_pose_data.get(obs_id,{}))
+            age=time.time()-sample.get('timestamp',0.)
+            if not sample.get('detected') or not 0<=age<=max_age:
+                raise ValueError(f'{obs_id} / Body_{self.obstacle_body_mapping.get(obs_id)}定位不可用或过期')
+            sample['position']=list(sample['position'])
+            sample['age_s']=age
+            return sample
     
     def start(self):
         """启动动捕数据采集"""
@@ -276,17 +285,61 @@ class MotionCapture(QObject):
             print(f"计算USV {usv_id} 速度失败: {e}")
             return 0.0, 0.0, 0.0
 
+    def store_pose(self, usv_id, pose):
+        """Publish a coherent pose/velocity sample; heading differences wrap at pi."""
+        if not all(math.isfinite(pose[k]) for k in ('x','y','heading','timestamp')):
+            raise ValueError('动捕数据包含非有限值')
+        with self._pose_lock:
+            previous=self.prev_pose_data.get(usv_id)
+            velocity=dict(u=0.,v=0.,V=0.,r=0.,ready=False)
+            if previous is not None:
+                dt=pose['timestamp']-previous['timestamp']
+                if dt<=0:return
+                if .001<=dt<=.30:
+                    u,v,V=self.calculate_velocity(usv_id,pose,previous,dt)
+                    raw=math.atan2(math.sin(pose['heading']-previous['heading']),math.cos(pose['heading']-previous['heading']))/dt
+                    prior=self.velocity_data.get(usv_id,{})
+                    alpha=dt/(.10+dt)
+                    rate=prior.get('r',raw) if prior.get('ready') else raw
+                    velocity=dict(u=u,v=v,V=V,r=rate+alpha*(raw-rate),ready=True)
+            self.velocity_data[usv_id]=velocity
+            self.latest_pose_data[usv_id]=dict(pose)
+            self.prev_pose_data[usv_id]=dict(pose)
+            self.last_update_time[usv_id]=pose['timestamp']
+            self._pose_ready.notify_all()
+
     def get_usv_state(self, usv_id):
-        """获取指定USV的最新状态向量"""
-        return [self.velocity_data[usv_id]['u'],
-                self.velocity_data[usv_id]['v'],
-                self.velocity_data[usv_id].get('r', 0.0),  # wrapped heading difference / measured dt
-                self.latest_pose_data[usv_id]['x'],
-                self.latest_pose_data[usv_id]['y'],
-                self.latest_pose_data[usv_id]['heading'],
-        ]
-        
-    
+        if not self.avoidance_enabled:
+            return self._original_get_usv_state(usv_id)
+        with self._pose_lock:
+            v=self.velocity_data[usv_id];p=self.latest_pose_data[usv_id]
+            return [v['u'],v['v'],v.get('r',0.),p['x'],p['y'],p['heading']]
+
+    def get_live_sample(self, usv_id, max_age=.30):
+        if not self.avoidance_enabled:
+            pose=self.latest_pose_data[usv_id]
+            return dict(state=self._original_get_usv_state(usv_id),timestamp=pose['timestamp'],
+                        age_s=time.time()-pose['timestamp'],body_id=self.usv_body_mapping.get(usv_id))
+        with self._pose_lock:
+            p=dict(self.latest_pose_data.get(usv_id,{}));v=dict(self.velocity_data.get(usv_id,{}))
+            age=time.time()-p.get('timestamp',0.)
+            if not v.get('ready') or not 0<=age<=max_age:
+                raise ValueError(f'{usv_id}定位过期或速度尚未就绪')
+            state=self.get_usv_state(usv_id)
+            if not all(math.isfinite(x) for x in state):raise ValueError('实测状态非有限')
+            return dict(state=state,timestamp=p['timestamp'],age_s=age,body_id=self.usv_body_mapping.get(usv_id))
+
+    def wait_live_sample(self, usv_id, max_age=.30, timeout_s=.6):
+        """Startup only: wait for real samples; never synthesize a ready speed."""
+        deadline=time.monotonic()+timeout_s
+        with self._pose_ready:
+            while True:
+                try:return self.get_live_sample(usv_id,max_age)
+                except ValueError:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:raise
+                    self._pose_ready.wait(remaining)
+
     def get_usv_body_mapping(self):
         """获取当前映射关系"""
         return self.usv_body_mapping.copy()

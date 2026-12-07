@@ -89,9 +89,41 @@ class ARXSimulationTests(unittest.TestCase):
             np.testing.assert_allclose(system.dynamics.get_augmented_state(),expected,atol=1e-12)
             self.assertTrue(result['terminal']['soft_constraint_checked'])
 
-    def test_pid_alternate_model_discards_stale_memory(self):
-        plant=self.plant();plant.set_state(np.ones(9)*.01);plant.update_state_stupid(1.,2.)
-        np.testing.assert_array_equal(plant.get_augmented_state()[6:],np.zeros(3))
-        self.assertEqual(plant.get_state().shape,(6,))
+    def test_legacy_model_entries_match_nine_state_predictor(self):
+        initial=np.array([.2,.03,-.04,.1,-.2,.8,.3,-.1,.2])
+        for entry,arguments,thrust in (
+            ('update_state_physics',(1.,2.),(1.,2.)),
+            ('update_state_stupid',(3.,1.),(1.,2.)),
+        ):
+            with self.subTest(entry=entry):
+                plant=self.plant();plant.set_state(initial)
+                getattr(plant,entry)(*arguments)
+                expected=initial+plant.T*np.asarray(self.mpc.f(initial,thrust)).ravel()
+                np.testing.assert_allclose(plant.get_augmented_state(),expected,atol=1e-13)
+
+    def test_all_control_laws_advance_the_same_nine_state_plant(self):
+        for law in ('PID','Backstepping','ADRC','NMPC'):
+            with self.subTest(law=law):
+                system=USVControlSystem('shared',guidance_law='LOS',control_law=law,mode='simulation')
+                system.mpc.configure_terminal(mode='legacy')
+                system.reset([.1,.01,.02,.1,.1,.2,.03,-.02,.04])
+                for k in range(10):
+                    before=system.dynamics.get_augmented_state()
+                    result=system.control('shared',(.2+.001*k,.1),(.21+.001*k,.1))
+                    inputs=[result['pwml'],result['pwmr']]
+                    expected=before+system.mpc.T*np.asarray(system.mpc.f(before,inputs)).ravel()
+                    np.testing.assert_allclose(system.dynamics.get_augmented_state(),expected,atol=1e-12)
+
+    def test_real_mode_does_not_advance_simulation(self):
+        measured=np.array([.1,.01,.02,.1,.1,.2])
+        for law in ('PID','Backstepping','ADRC','NMPC'):
+            with self.subTest(law=law):
+                system=USVControlSystem('real',guidance_law='LOS',control_law=law)
+                system.mpc.configure_terminal(mode='legacy')
+                def unexpected_step(*args):
+                    self.fail('real mode advanced simulation')
+                system.dynamics.update_state=unexpected_step
+                system.control('real',(.2,.1),(.21,.1),usv_state=measured)
+                np.testing.assert_allclose(system.dynamics.get_state(),measured,atol=1e-14)
 
 if __name__=='__main__':unittest.main(verbosity=2)
