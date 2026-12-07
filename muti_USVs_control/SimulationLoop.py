@@ -1,0 +1,121 @@
+"""Simulation-only tracking controllers; never used with measured boat state.
+
+Inputs are signed ARX model units, not PWM microseconds. The unchanged nine-state
+plant is stepped exactly once per sample. Live controller instances are not tuned.
+"""
+import math
+import numpy as np
+
+
+def wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+class SimulationLoop:
+    INPUT_LIMIT = 60.
+
+    def __init__(self):
+        self.integral = np.zeros(2)
+        self.previous_error = None
+        self.previous_target = None
+        self.previous_velocity = None
+        self.previous_acceleration = None
+        self.disturbance = np.zeros(2)
+        self.mpc = None
+        self.law = None
+        self.sideslip = 0.
+        self.yaw_reference = 0.
+        self.previous_reference_heading = None
+
+    def update(self, system, point, following, obstacles, preview):
+        if system.current_control != self.law:
+            self.__init__()
+            self.law = system.current_control
+        x = system.dynamics.get_augmented_state()
+        dt = system.dynamics.T
+        reference_velocity = (np.asarray(following)-point)/dt
+        # A moving reference needs velocity feedforward even at zero position error.
+        gain = 1.0 if system.current_guidance == 'LOS' else .8
+        velocity = reference_velocity + gain*(np.asarray(point)-x[3:5])
+        magnitude = np.linalg.norm(velocity)
+        heading = math.atan2(velocity[1], velocity[0]) if magnitude > 1e-7 else x[5]
+        # Compensate the ARX model's nonzero sway instead of commanding v=0.
+        beta = float(np.clip(math.atan2(x[1], max(abs(x[0]), .2)), -.7, .7))
+        self.sideslip += (1.-math.exp(-dt/.8))*(beta-self.sideslip)
+        heading -= self.sideslip
+        speed = min(magnitude, .8)*max(.1, math.cos(wrap(heading-x[5])))
+        if obstacles and not getattr(system, '_planned_reference_active', False):
+            heading, speed, point = system.obstacle_avoidance.compute_avoidance(
+                x[3:5], wrap(x[5]), heading, speed, obstacles, point)
+        system.desired_heading, system.desired_speed = wrap(heading), float(speed)
+        error = np.array([speed-x[0], wrap(heading-x[5])])
+        reference_heading = math.atan2(reference_velocity[1],reference_velocity[0]) if np.linalg.norm(reference_velocity)>1e-7 else heading
+        rate = 0. if self.previous_reference_heading is None else wrap(reference_heading-self.previous_reference_heading)/dt
+        self.yaw_reference += (1.-math.exp(-dt/.3))*(float(np.clip(rate,-1.5,1.5))-self.yaw_reference)
+        self.previous_reference_heading = reference_heading
+        rate = self.yaw_reference
+        speed_rate = 0. if self.previous_target is None else (speed-self.previous_target[0])/dt
+        speed_rate = float(np.clip(speed_rate, -.8, .8))
+        coefficients = np.asarray(system.dynamics._arx_coefficients)
+        u,v,r = x[:3]
+        common = [u,v,r,0.,0.,1.,*x[6:]]
+        drift = np.sum(coefficients*np.array([[v*r,*common],[u*r,*common],[u*v,*common]]),axis=1)[[0,2]]
+        matrix = coefficients[np.ix_([0,2],[4,5])]
+        if system.current_control == 'NMPC':
+            command = self._nmpc(system, x, point, reference_velocity, preview)
+        else:
+            candidate_integral = np.clip(self.integral+dt*error, [-.4,-.6],[.4,.6])
+            if system.current_control == 'PID':
+                derivative = np.zeros(2) if self.previous_error is None else np.array([
+                    (error[0]-self.previous_error[0])/dt,
+                    wrap(error[1]-self.previous_error[1])/dt])
+                acceleration = np.array([1.8*error[0]+.25*candidate_integral[0]+.08*derivative[0],
+                    2.5*error[1]+.2*candidate_integral[1]+1.8*(rate-r)])
+            elif system.current_control == 'Backstepping':
+                virtual_rate = rate+1.8*error[1]
+                acceleration = np.array([speed_rate+2.*error[0], 2.5*(virtual_rate-r)+error[1]])
+            else:  # ADRC: estimate the acceleration residual after nominal ARX compensation.
+                if self.previous_velocity is not None:
+                    residual = (x[[0,2]]-self.previous_velocity)/dt-self.previous_acceleration
+                    self.disturbance += .2*(np.clip(residual,-2.,2.)-self.disturbance)
+                acceleration = np.array([speed_rate+2.*error[0],3.*error[1]+2.2*(rate-r)])-self.disturbance
+            acceleration = np.clip(acceleration, [-1.2,-3.], [1.2,3.])
+            raw = np.linalg.solve(matrix, acceleration-drift)
+            command = np.clip(raw, -self.INPUT_LIMIT, self.INPUT_LIMIT)
+            # Conditional integration prevents accumulated error during saturation.
+            if np.max(abs(raw-command)) < 1e-8:
+                self.integral = candidate_integral
+        self.previous_velocity = x[[0,2]].copy()
+        self.previous_acceleration = drift+matrix@command
+        self.previous_error = error
+        self.previous_target = (speed, heading)
+        system.Tp, system.Ts = map(float, command)
+        system.dynamics.update_state(system.Tp, system.Ts)
+
+    def _nmpc(self, system, state, point, velocity, preview):
+        if self.mpc is None:
+            from USVController import MPCController
+            self.mpc = MPCController(prediction_horizon=system.mpc.N,dt=system.dynamics.T,
+                                     min_output=-self.INPUT_LIMIT,max_output=self.INPUT_LIMIT)
+            # Reuse the exact predictor belonging to this plant, including ARX memory.
+            self.mpc.f = system.mpc.f
+            self.mpc.Q = [3.,.2,1.,300.,300.,2.]
+            self.mpc.R = [.002,.002]
+            self.mpc.F_low = [3.,.2,1.,300.,300.,2.]
+            self.mpc.F_high = [3.,.2,1.,600.,600.,3.]
+            self.mpc.lbx = [-self.INPUT_LIMIT]*(2*self.mpc.N)
+            self.mpc.ubx = [self.INPUT_LIMIT]*(2*self.mpc.N)
+        self.mpc.copy_terminal_settings_from(system.mpc)
+        target_heading = state[5]+wrap(system.desired_heading-state[5])
+        target_point = np.asarray(point)
+        if self.mpc.terminal_settings['mode'] == 'legacy':
+            target_point = target_point+.3*velocity
+        target = [system.desired_speed,0.,self.yaw_reference,*target_point,target_heading]
+        if preview is None:
+            # Only local straight-line extrapolation is available without a preview.
+            refs = np.tile(np.r_[target,np.zeros(3)],(self.mpc.N+1,1))
+            refs[:,3:5] = np.asarray(point)+np.arange(self.mpc.N+1)[:,None]*self.mpc.T*velocity
+            preview = dict(X=refs,identity='simulation_local_reference',source='local_extrapolation')
+        command = self.mpc.update(state,target,self.mpc.T,preview)
+        system.mpc.terminal_diagnostics = dict(self.mpc.terminal_diagnostics)
+        return np.asarray(command)

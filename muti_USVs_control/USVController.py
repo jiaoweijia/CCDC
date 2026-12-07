@@ -1140,6 +1140,7 @@ class USVControlSystem:
         """
         # 重置动力学模型
         self.dynamics.reset_state(initial_state)
+        self._simulation_loop = None
         
         # 重置所有控制器
         self.speed_pid.reset()
@@ -1279,6 +1280,16 @@ class USVControlSystem:
         """
         self.usv_id = usv_id
         self.reference_point = reference_point
+        if usv_state is None:
+            from SimulationLoop import SimulationLoop
+            if getattr(self, '_simulation_loop', None) is None:
+                self._simulation_loop = SimulationLoop()
+            self.simulation_enabled = True
+            self._simulation_loop.update(self, reference_point, next_reference_point,
+                                         self.obstacles if obstacles is None else obstacles,
+                                         reference_preview)
+            return self.get_result()
+        self._simulation_loop = None
         if usv_state is not None:
             self.dynamics.set_state(usv_state)
             self.simulation_enabled = False

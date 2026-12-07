@@ -68,12 +68,15 @@ class ARXSimulationTests(unittest.TestCase):
         system.mpc.configure_terminal(mode='legacy')
         initial=np.array([.1,0.,0.,.1,.1,0.,6.,.1,-.1])
         system.reset(initial)
+        # The simulation owns an isolated NMPC instance; instrument that solver.
+        system.control('memory',(.2,.1),(.21,.1))
+        system.dynamics.set_state(initial)
         captured=[]
         class Solver:
             def __call__(self,**kwargs):
                 captured.append(np.asarray(kwargs['p']))
                 return {'x':ca.DM.zeros(2*system.mpc.N)}
-        system.mpc.solver=Solver()
+        system._simulation_loop.mpc.solver=Solver()
         system.control('memory',(.2,.1),(.21,.1))
         np.testing.assert_array_equal(captured[0][:9],initial)
         expected=initial+system.mpc.T*np.asarray(system.mpc.f(initial,[0.,0.])).ravel()
