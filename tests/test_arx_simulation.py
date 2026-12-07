@@ -79,6 +79,8 @@ class ARXSimulationTests(unittest.TestCase):
         system._simulation_loop.mpc.solver=Solver()
         system.control('memory',(.2,.1),(.21,.1))
         np.testing.assert_array_equal(captured[0][:9],initial)
+        # Heuristic simulation no longer deliberately advances the position target.
+        np.testing.assert_allclose(captured[0][12:14],[.2,.1],atol=1e-12)
         expected=initial+system.mpc.T*np.asarray(system.mpc.f(initial,[0.,0.])).ravel()
         np.testing.assert_allclose(system.dynamics.get_augmented_state(),expected,atol=1e-12)
 

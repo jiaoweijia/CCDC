@@ -44,6 +44,14 @@ class SimulationLoop:
         self.sideslip += (1.-math.exp(-dt/.8))*(beta-self.sideslip)
         heading -= self.sideslip
         speed = min(magnitude, .8)*max(.1, math.cos(wrap(heading-x[5])))
+        reference_speed = float(np.linalg.norm(reference_velocity))
+        if reference_speed > 1e-7:
+            tangent = reference_velocity/reference_speed
+            ahead = max(0.,float((x[3:5]-np.asarray(point))@tangent))
+            # Slow down only after passing the moving reference in its direction
+            # of travel. Cross-track distance alone must not trigger this brake.
+            # Smoothly retain at least half the target speed to avoid stop/go turns.
+            speed *= 1.-float(np.clip(3.*ahead,0.,.5))
         if obstacles and not getattr(system, '_planned_reference_active', False):
             heading, speed, point = system.obstacle_avoidance.compute_avoidance(
                 x[3:5], wrap(x[5]), heading, speed, obstacles, point)
@@ -108,8 +116,6 @@ class SimulationLoop:
         self.mpc.copy_terminal_settings_from(system.mpc)
         target_heading = state[5]+wrap(system.desired_heading-state[5])
         target_point = np.asarray(point)
-        if self.mpc.terminal_settings['mode'] == 'legacy':
-            target_point = target_point+.3*velocity
         target = [system.desired_speed,0.,self.yaw_reference,*target_point,target_heading]
         if preview is None:
             # Only local straight-line extrapolation is available without a preview.
