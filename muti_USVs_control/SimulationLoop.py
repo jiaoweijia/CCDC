@@ -90,6 +90,7 @@ class SimulationLoop:
             acceleration = np.clip(acceleration, [-1.2,-3.], [1.2,3.])
             raw = np.linalg.solve(matrix, acceleration-drift)
             command = np.clip(raw, -self.INPUT_LIMIT, self.INPUT_LIMIT)
+            command = self._limit_progress(x,dt,coefficients,point,reference_velocity,command)
             # Conditional integration prevents accumulated error during saturation.
             if np.max(abs(raw-command)) < 1e-8:
                 self.integral = candidate_integral
@@ -99,6 +100,62 @@ class SimulationLoop:
         self.previous_target = (speed, heading)
         system.Tp, system.Ts = map(float, command)
         system.dynamics.update_state(system.Tp, system.Ts)
+
+    def _limit_progress(self, state, dt, coefficients, point, velocity, command):
+        """Predict the next ARX velocity and brake before crossing the reference.
+
+        A two-input bounded projection preserves yaw acceleration where possible.
+        The Euler plant's next position uses the OLD velocity, so it is too late
+        to brake based solely on the current position after crossing has occurred.
+        """
+        ref_speed = float(np.linalg.norm(velocity))
+        if ref_speed < 1e-7:
+            return command
+        tangent = velocity/ref_speed
+        u,v,r = state[:3]
+        psi = state[5]
+        direction = np.array([math.cos(psi+dt*r),math.sin(psi+dt*r)])
+        cross = np.array([-direction[1],direction[0]])
+        projection = np.array([direction@tangent,cross@tangent])
+        if projection[0] < .3:
+            return command  # Heading recovery takes priority while facing away.
+        world_velocity = np.array([u*math.cos(psi)-v*math.sin(psi),
+                                   u*math.sin(psi)+v*math.cos(psi)])
+        lateral = float((np.asarray(point)-state[3:5])@np.array([-tangent[1],tangent[0]]))
+        if abs(lateral) > .1:
+            return command  # Recover the path before enforcing a following gap.
+        next_gap = float((np.asarray(point)+dt*velocity-state[3:5]-dt*world_velocity)@tangent)
+        common = [u,v,r,0.,0.,1.,*state[6:]]
+        drift = np.sum(coefficients*np.array([[v*r,*common],[u*r,*common],[u*v,*common]]),axis=1)
+        base_progress = float(projection@(state[:2]+dt*drift[:2]))
+        a = dt*projection@coefficients[:2,4:6]
+        current_progress = float(world_velocity@tangent)
+        # Keep a small following margin and cap deceleration to avoid reversals
+        # from a single sampled reference jump. No state/position is overwritten.
+        limit = max(ref_speed+.5*(next_gap-.02),current_progress-1.2*dt)
+        b = limit-base_progress
+        if a@command <= b+1e-12:
+            return command
+        B = coefficients[np.ix_([0,2],[4,5])]
+        H = B.T@np.diag([1.,10.])@B+1e-9*np.eye(2)
+        direction = np.linalg.solve(H,a)
+        candidates = [command-direction*((a@command-b)/(a@direction))]
+        bound = self.INPUT_LIMIT
+        for axis in range(2):
+            other = 1-axis
+            for edge in (-bound,bound):
+                if abs(a[other])>1e-12:
+                    value=np.zeros(2);value[axis]=edge;value[other]=(b-a[axis]*edge)/a[other]
+                    candidates.append(value)
+        feasible=[value for value in candidates if np.max(abs(value))<=bound+1e-9 and a@value<=b+1e-9]
+        if feasible:
+            result=min(feasible,key=lambda value:float((value-command)@H@(value-command)))
+        else:
+            # The bound is unreachable under actuator limits: apply maximal
+            # available braking, rather than pretending the constraint was met.
+            result=-bound*np.sign(a)
+        self.integral[0]=min(self.integral[0],0.)
+        return np.clip(result,-bound,bound)
 
     def _nmpc(self, system, state, point, velocity, preview):
         if self.mpc is None:

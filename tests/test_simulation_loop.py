@@ -10,7 +10,7 @@ def test_full_record_tracking(law,shape,limit):
     metrics=run(law,shape)
     assert metrics['rmse']<limit,metrics
     assert metrics['peak_input']<=60.+1e-6
-    ahead_limits={'ellipse':{'PID':.075,'ADRC':.07,'Backstepping':.13,'NMPC':.002},
+    ahead_limits={'ellipse':{'PID':.04,'ADRC':.04,'Backstepping':.04,'NMPC':.002},
                   'clover4':{'PID':.15,'ADRC':.09,'Backstepping':.1,'NMPC':.002}}
     assert metrics['ahead_rms']<ahead_limits[shape][law],metrics
 
@@ -38,3 +38,41 @@ def test_simulation_tuning_and_reset_do_not_leak_into_live_controller():
     assert s._simulation_loop is None
     s.reset()
     assert s._simulation_loop is None
+
+
+@pytest.mark.parametrize('law',['PID','ADRC','Backstepping'])
+def test_anticipatory_braking_uses_actual_next_velocity(law):
+    s=USVControlSystem('closing',control_law=law,guidance_law='LOS')
+    initial=np.array([.4,.03,.1,0.,0.,0.,.1,-.02,.03])
+    s.reset(initial)
+    out=s.control('closing',(.02,0.),(.04,0.))
+    after=s.dynamics.get_augmented_state()
+    # .02m current gap closes during the imminent Euler position step. The
+    # governor must brake before that step, not wait for a negative position gap.
+    progress=after[0]*np.cos(after[5])-after[1]*np.sin(after[5])
+    assert progress <= .28+1e-10
+    assert s.desired_speed>0.  # This is an input correction, not freezing a marker.
+    expected=initial+s.dynamics.T*np.asarray(s.mpc.f(initial,[out['pwml'],out['pwmr']])).ravel()
+    np.testing.assert_allclose(after,expected,atol=1e-12)
+
+
+@pytest.mark.parametrize('mode',['legacy','fixed','adaptive'])
+def test_nmpc_simulation_matches_gaifangzhen1(mode):
+    import subprocess,types
+    baseline=types.ModuleType('previous_simulation_loop')
+    exec(compile(subprocess.check_output(['git','show','14be952:muti_USVs_control/SimulationLoop.py']),
+                 'previous_simulation_loop','exec'),baseline.__dict__)
+    systems=[USVControlSystem('unchanged',control_law='NMPC') for _ in range(2)]
+    for s in systems:
+        s.reset([.1,.01,.02,0.,0.,.1,.01,0.,0.])
+        s.mpc.configure_terminal(mode=mode)
+    systems[1]._simulation_loop=baseline.SimulationLoop()
+    for k in range(8):
+        outputs=[s.control('unchanged',(.1+.01*k,.03),(.11+.01*k,.03)) for s in systems]
+        np.testing.assert_allclose([outputs[0]['pwml'],outputs[0]['pwmr']],
+                                   [outputs[1]['pwml'],outputs[1]['pwmr']],atol=1e-10,rtol=1e-10)
+        np.testing.assert_allclose(systems[0].dynamics.get_augmented_state(),
+                                   systems[1].dynamics.get_augmented_state(),atol=1e-10,rtol=1e-10)
+    for s in systems:
+        s.reset()
+        assert s._simulation_loop is None
