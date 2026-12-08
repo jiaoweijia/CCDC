@@ -13,6 +13,9 @@ def test_full_record_tracking(law,shape,limit):
     ahead_limits={'ellipse':{'PID':.04,'ADRC':.04,'Backstepping':.04,'NMPC':.002},
                   'clover4':{'PID':.15,'ADRC':.09,'Backstepping':.1,'NMPC':.002}}
     assert metrics['ahead_rms']<ahead_limits[shape][law],metrics
+    if shape=='clover4' and law!='NMPC':
+        corner_limits={'PID':.11,'ADRC':.20,'Backstepping':.11}
+        assert metrics['corner_ahead_p95']<corner_limits[law],metrics
 
 
 def test_ahead_brake_uses_along_track_error_and_keeps_motion_continuous():
@@ -57,10 +60,10 @@ def test_anticipatory_braking_uses_actual_next_velocity(law):
 
 
 @pytest.mark.parametrize('mode',['legacy','fixed','adaptive'])
-def test_nmpc_simulation_matches_gaifangzhen1(mode):
+def test_nmpc_simulation_matches_gaifangzhen2(mode):
     import subprocess,types
     baseline=types.ModuleType('previous_simulation_loop')
-    exec(compile(subprocess.check_output(['git','show','14be952:muti_USVs_control/SimulationLoop.py']),
+    exec(compile(subprocess.check_output(['git','show','310f2eb:muti_USVs_control/SimulationLoop.py']),
                  'previous_simulation_loop','exec'),baseline.__dict__)
     systems=[USVControlSystem('unchanged',control_law='NMPC') for _ in range(2)]
     for s in systems:
@@ -76,3 +79,32 @@ def test_nmpc_simulation_matches_gaifangzhen1(mode):
     for s in systems:
         s.reset()
         assert s._simulation_loop is None
+
+
+@pytest.mark.parametrize('law',['PID','ADRC','Backstepping'])
+def test_turn_speed_cap_stays_active_outside_predictive_corridor(law):
+    from SimulationLoop import SimulationLoop
+    s=USVControlSystem('turn',control_law=law)
+    s.reset([.2,0.,0.,0.,-.3,np.arctan2(.3,.2)])
+    s._simulation_loop=SimulationLoop()
+    s._simulation_loop.law=law
+    s._simulation_loop.previous_reference_heading=-.1
+    s.control('turn',(0.,0.),(.02,0.))
+    # A 1rad/s reference turn plus .3m cross-track error used to demand .36m/s
+    # while the governor was bypassed. Reference speed is only .2m/s.
+    np.testing.assert_allclose(s.desired_speed,.2,atol=1e-12)
+
+
+def test_sway_motion_is_braked_even_with_bow_away_from_tangent():
+    from SimulationLoop import SimulationLoop
+    s=USVControlSystem('sway')
+    state=np.array([.2,-.35,0.,0.,0.,1.3,0.,0.,0.])
+    c=np.asarray(s.dynamics._arx_coefficients)
+    loop=SimulationLoop()
+    command=loop._limit_progress(state,.1,c,(.02,0.),np.array([.2,0.]),np.array([10.,10.]))
+    predicted=state+.1*np.asarray(s.mpc.f(state,command)).ravel()
+    progress=predicted[0]*np.cos(predicted[5])-predicted[1]*np.sin(predicted[5])
+    current=state[0]*np.cos(state[5])-state[1]*np.sin(state[5])
+    assert np.cos(state[5])<.3  # Previously bypassed the brake altogether.
+    assert progress<=current-.12+1e-10
+    assert np.max(abs(command))<=60.+1e-10

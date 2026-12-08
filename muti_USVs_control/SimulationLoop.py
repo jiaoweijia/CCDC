@@ -26,6 +26,7 @@ class SimulationLoop:
         self.sideslip = 0.
         self.yaw_reference = 0.
         self.previous_reference_heading = None
+        self.corner_rate = 0.
 
     def update(self, system, point, following, obstacles, preview):
         if system.current_control != self.law:
@@ -52,6 +53,16 @@ class SimulationLoop:
             # of travel. Cross-track distance alone must not trigger this brake.
             # Smoothly retain at least half the target speed to avoid stop/go turns.
             speed *= 1.-float(np.clip(3.*ahead,0.,.5))
+        if system.current_control != 'NMPC':
+            self.corner_rate = 0.
+            if self.previous_reference_heading is not None and reference_speed > 1e-7:
+                reference_angle = math.atan2(reference_velocity[1],reference_velocity[0])
+                self.corner_rate = wrap(reference_angle-self.previous_reference_heading)/dt
+                turn_weight = float(np.clip((abs(self.corner_rate)-.2)/.3,0.,1.))
+                # Cross-track correction may increase the guidance-vector norm.
+                # In a turn that must not command faster travel than the reference.
+                # Apply this cap even outside the predictive governor's corridor.
+                speed = (1.-turn_weight)*speed+turn_weight*min(speed,reference_speed)
         if obstacles and not getattr(system, '_planned_reference_active', False):
             heading, speed, point = system.obstacle_avoidance.compute_avoidance(
                 x[3:5], wrap(x[5]), heading, speed, obstacles, point)
@@ -111,14 +122,19 @@ class SimulationLoop:
         ref_speed = float(np.linalg.norm(velocity))
         if ref_speed < 1e-7:
             return command
-        tangent = velocity/ref_speed
+        # Predict the reference tangent over half the next Euler sample instead
+        # of comparing a turning boat to a frozen straight-line direction.
+        turn = float(np.clip(self.corner_rate,-3.,3.))*dt*.5
+        rotation = np.array([[math.cos(turn),-math.sin(turn)],
+                             [math.sin(turn),math.cos(turn)]])
+        tangent = rotation@(velocity/ref_speed)
         u,v,r = state[:3]
         psi = state[5]
         direction = np.array([math.cos(psi+dt*r),math.sin(psi+dt*r)])
         cross = np.array([-direction[1],direction[0]])
         projection = np.array([direction@tangent,cross@tangent])
-        if projection[0] < .3:
-            return command  # Heading recovery takes priority while facing away.
+        # Never skip braking merely because the BOW is not tangent to the path:
+        # the ARX sway velocity can still carry the boat past the reference.
         world_velocity = np.array([u*math.cos(psi)-v*math.sin(psi),
                                    u*math.sin(psi)+v*math.cos(psi)])
         lateral = float((np.asarray(point)-state[3:5])@np.array([-tangent[1],tangent[0]]))
@@ -137,7 +153,7 @@ class SimulationLoop:
         if a@command <= b+1e-12:
             return command
         B = coefficients[np.ix_([0,2],[4,5])]
-        H = B.T@np.diag([1.,10.])@B+1e-9*np.eye(2)
+        H = B.T@np.diag([1.,3.])@B+1e-9*np.eye(2)
         direction = np.linalg.solve(H,a)
         candidates = [command-direction*((a@command-b)/(a@direction))]
         bound = self.INPUT_LIMIT
